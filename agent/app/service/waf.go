@@ -546,6 +546,29 @@ func validateRuleMatchValue(matchType, matchValue string) error {
 	return nil
 }
 
+// wafForgeableMatchTypes 是客户端可以自由伪造的匹配维度。
+//
+// 把它们用在 allow 规则上等于把「伪造一个 User-Agent」变成通行证：攻击者
+// 只要带上下载来的浏览器 UA 就命中白名单，后续语义检测全部跳过。deny/log
+// 规则用这些维度没有问题（伪造只会增加被拦的概率），所以只限制 allow。
+var wafForgeableMatchTypes = map[string]bool{
+	"ua":      true,
+	"referer": true,
+	"cookie":  true,
+	"header":  true,
+}
+
+// validateAllowMatchType 拒绝「allow + 客户端可伪造维度」的组合。
+//
+// 这是新建/改为 allow 时的硬约束；存量规则在 UpdateRule 里有豁免
+// （保持原组合时仍可编辑其它字段），避免升级后老规则无法维护。
+func validateAllowMatchType(action, matchType string) error {
+	if action != model.WAFActionAllow || !wafForgeableMatchTypes[matchType] {
+		return nil
+	}
+	return fmt.Errorf("allow rule cannot match %q: the client controls this value and can forge it to bypass all detection; use ip, cidr, ip_group, geo or path instead", matchType)
+}
+
 // wafExprMaxLen 与数据面 expr.lua 的 _M.eval 长度上限保持一致。
 const wafExprMaxLen = 1024
 
@@ -791,6 +814,9 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 	if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
 		return err
 	}
+	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
+		return err
+	}
 	if req.Scope == model.WAFScopeSite && req.WebsiteID == 0 {
 		return fmt.Errorf("site rule requires websiteId")
 	}
@@ -827,6 +853,13 @@ func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
 		return err
 	}
 	original := rule
+	// allow + 可伪造维度的存量规则：保持原组合时允许继续编辑其它字段，
+	// 只拒绝「改成 allow」或「改成可伪造维度」，避免升级后老规则无法维护。
+	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
+		if !(original.Action == model.WAFActionAllow && original.MatchType == req.MatchType) {
+			return err
+		}
+	}
 	rule.Name = req.Name
 	rule.Priority = req.Priority
 	rule.MatchType = req.MatchType
@@ -1364,8 +1397,10 @@ func (w WAFService) MarkFalsePositive(req request.WAFFalsePositiveOp) error {
 	} else if log.IP != "" && !ipOK {
 		return fmt.Errorf("false positive log %d IP contains both single and double quotes; cannot build a scoped allow rule, please create the rule manually", log.ID)
 	} else if log.IP != "" && log.Path == "" {
-		// 日志确实没有 path，只剩 IP 一个信号：按 IP 放行是唯一可用且可见的选择。
-		matchType, matchValue = "ip", log.IP
+		// 日志没有 path，只剩 IP：按 IP 放行等于把该 IP 的全部请求放行最长 30 天，
+		// 而管理员只确认了「这一条误报」。与 path 含引号的处理保持一致，返回明确
+		// 错误交管理员手工建规则，绝不静默放宽到整 IP。
+		return fmt.Errorf("false positive log %d has no request path; refusing to allow the whole IP, please create a path-scoped rule manually", log.ID)
 	} else if log.Path != "" && log.IP == "" {
 		matchType, matchValue = "path", log.Path
 	}

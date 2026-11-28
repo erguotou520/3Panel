@@ -209,6 +209,9 @@ local function reset_state()
     T.dict_store = {}
     ngx.status = nil
     ngx.shared.waf_dict = new_dict()
+    -- 生产环境的 ngx.re 是 PCRE；单测默认不安装，让既有断言继续走 Lua 兜底
+    -- 分支。需要覆盖生产候选筛的用例自行临时挂载 ngx.re（见文件末尾 P3-1）。
+    ngx.re = nil
 end
 
 local pass, fail = 0, 0
@@ -3102,6 +3105,56 @@ do
     local first_evt = first and json.decode(first)
     check("P2-11 写失败那次的事件确已补写", first_evt ~= nil and first_evt.attackType == "sqli")
     io.open = real_open
+end
+
+-- ==================== 2026-11-28 第三轮：CC 挑战后计数 / 生产 PCRE 分支 ====================
+
+-- P2-2：挑战通过后仍计数，只放大阈值。
+-- 旧实现 access.lua 用 `not challenge.passed()` 整体跳过 CC：脚本请求一次
+-- 拿到 cookie 就能免检一小时。这里验证 cc.check 的放宽语义。
+do
+    reset_state()
+    T.vars.remote_addr = "1.2.3.4"
+    local cc_mod = require("waf.cc")
+    local conf = {limit = 3, window = 60, action = "deny"}
+    check("P2-2 CC 第1次放行", cc_mod.check(conf) == nil)
+    check("P2-2 CC 第2次放行", cc_mod.check(conf) == nil)
+    check("P2-2 CC 第3次放行", cc_mod.check(conf) == nil)
+    check("P2-2 CC 第4次拒绝", cc_mod.check(conf) == "deny")
+
+    reset_state()
+    T.vars.remote_addr = "1.2.3.4"
+    local last
+    for _ = 1, 30 do last = cc_mod.check(conf, 10) end
+    check("P2-2 挑战通过后 30 次仍放行（阈值放大 10 倍）", last == nil)
+    check("P2-2 挑战通过后第 31 次拒绝", cc_mod.check(conf, 10) == "deny")
+end
+
+-- P3-1：ngx.re 生产候选筛分支。
+-- 默认不安装 ngx.re（既有断言全部走 Lua 兜底分支）；这里临时挂一个
+-- Lua pattern 近似实现，只验证「生产分支被进入且热路径不抛错」。
+-- 语义不等价（PCRE 的 \b / 非贪婪 / 完整字符类无法映射），真实 PCRE
+-- 行为由 e2e_smoke.sh 在 OpenResty 里验证。
+do
+    reset_state()
+    local re_calls = 0
+    ngx.re = {
+        find = function(subject, pattern)
+            re_calls = re_calls + 1
+            local p = pattern
+            p = p:gsub("%(%?:", "(")
+            p = p:gsub("\\d", "%%d"):gsub("\\w", "%%w"):gsub("\\s", "%%s")
+            local ok, from = pcall(string.find, subject, p)
+            if ok and from then return from, from end
+            return nil
+        end,
+    }
+    local sem = require("waf.semantic")
+    local ok = pcall(function() sem.detect_exposure("/actuator/env") end)
+    check("P3-1 ngx.re 存在时生产候选筛不抛错", ok == true)
+    check("P3-1 生产候选筛分支确实被调用", re_calls > 0)
+    -- 单测里恢复为「未安装」，避免影响后续用例
+    ngx.re = nil
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))

@@ -4,6 +4,18 @@ local _M = {}
 
 local CHALLENGE_COOKIE = "waf_challenge"
 
+-- 挑战 cookie 有效期。旧值 3600s：一次挑战能让脚本免检一小时。
+-- 现在 CC 计数不再因 cookie 整体跳过（只放大阈值），这里再把窗口收到 15 分钟，
+-- 即使 cookie 被脚本复用，暴露面也有限。
+local COOKIE_TTL = 900
+
+-- 签名载荷包含 host：同一 OpenResty 上的多个站点不再共用一张通行证。
+-- 绑定 host 后历史 cookie 会失效一次，浏览器重新挑战即可，无需人工干预。
+local function challenge_payload(expires)
+    return expires .. "|" .. (ngx.var.remote_addr or "") .. "|"
+        .. (ngx.var.http_user_agent or "") .. "|" .. (ngx.var.host or "")
+end
+
 function _M.passed()
     local token = ngx.var["cookie_" .. CHALLENGE_COOKIE]
     local secret = ngx.var.waf_challenge_secret
@@ -17,21 +29,21 @@ function _M.passed()
     if not expires or tonumber(expires) < ngx.time() then
         return false
     end
-    local payload = expires .. "|" .. (ngx.var.remote_addr or "") .. "|" .. (ngx.var.http_user_agent or "")
+    local payload = challenge_payload(expires)
     local expected = ngx.encode_base64(ngx.hmac_sha1(secret, payload), true):gsub("=+$", "")
     return signature == expected
 end
 
 function _M.respond()
-    local expires = tostring(ngx.time() + 3600)
+    local expires = tostring(ngx.time() + COOKIE_TTL)
     local secret = ngx.var.waf_challenge_secret or ""
-    local payload = expires .. "|" .. (ngx.var.remote_addr or "") .. "|" .. (ngx.var.http_user_agent or "")
+    local payload = challenge_payload(expires)
     local signature = ngx.encode_base64(ngx.hmac_sha1(secret, payload), true):gsub("=+$", "")
     local token = expires .. "." .. signature
     ngx.status = 200
     ngx.header.content_type = "text/html; charset=utf-8"
     -- Cookie is server-issued and never needs to be readable by page scripts.
-    local attributes = "; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax"
+    local attributes = "; Path=/; Max-Age=" .. COOKIE_TTL .. "; HttpOnly; SameSite=Lax"
     if ngx.var.scheme == "https" then attributes = attributes .. "; Secure" end
     ngx.header["Set-Cookie"] = CHALLENGE_COOKIE .. "=" .. token .. attributes
     ngx.say('<!DOCTYPE html><html><body>')

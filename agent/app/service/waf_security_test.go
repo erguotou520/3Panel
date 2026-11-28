@@ -450,3 +450,124 @@ func TestValidateRuleMatchValueAcceptsValid(t *testing.T) {
 		t.Errorf("合法 IPv6 规则应能创建: %v", err)
 	}
 }
+
+// ==================== 2026-11-28: allow 可伪造维度 / 无 path 加白 ====================
+
+// allow 规则命中后跳过全部后续检测，所以它的匹配维度必须是客户端无法伪造的。
+// UA / Referer / Cookie / Header 都由客户端完全控制，攻击者伪造一个浏览器 UA
+// 就能拿到白名单通行证。
+func TestValidateAllowMatchTypeRejectsForgeableDimensions(t *testing.T) {
+	cases := []struct {
+		action  string
+		mt      string
+		wantErr bool
+	}{
+		{model.WAFActionAllow, "ua", true},
+		{model.WAFActionAllow, "referer", true},
+		{model.WAFActionAllow, "cookie", true},
+		{model.WAFActionAllow, "header", true},
+		{model.WAFActionAllow, "ip", false},
+		{model.WAFActionAllow, "cidr", false},
+		{model.WAFActionAllow, "ip_group", false},
+		{model.WAFActionAllow, "geo", false},
+		{model.WAFActionAllow, "path", false},
+		{model.WAFActionAllow, "expr", false},
+		// deny/log 用这些维度没有风险：伪造只会增加被拦的概率。
+		{model.WAFActionDeny, "ua", false},
+		{model.WAFActionLog, "cookie", false},
+		{"challenge", "header", false},
+	}
+	for _, c := range cases {
+		err := validateAllowMatchType(c.action, c.mt)
+		if c.wantErr && err == nil {
+			t.Errorf("%s + %s 应被拒绝，实际通过", c.action, c.mt)
+		}
+		if !c.wantErr && err != nil {
+			t.Errorf("%s + %s 不应被拒绝: %v", c.action, c.mt, err)
+		}
+	}
+}
+
+func TestCreateRuleRejectsAllowWithForgeableDimension(t *testing.T) {
+	setupWAFTestDB(t)
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	err := svc.CreateRule(request.WAFRuleCreate{
+		Name: "forged-ua", Scope: model.WAFScopeGlobal,
+		MatchType: "ua", MatchValue: "Mozilla", MatchOp: "contains",
+		Action: model.WAFActionAllow,
+	})
+	if err == nil {
+		t.Fatal("allow + ua 应被拒绝，否则伪造 UA 即可绕过全部检测")
+	}
+	var count int64
+	global.DB.Model(&model.WAFRule{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("被拒的规则不应落库，实际 %d 条", count)
+	}
+}
+
+// 存量 allow + 可伪造维度规则必须仍可编辑其它字段，否则升级后老规则无法维护。
+func TestUpdateRuleKeepsLegacyAllowRuleEditable(t *testing.T) {
+	setupWAFTestDB(t)
+	legacy := model.WAFRule{
+		Name: "legacy", Scope: model.WAFScopeGlobal, Priority: 10,
+		MatchType: "ua", MatchValue: "Mozilla", MatchOp: "contains",
+		Action: model.WAFActionAllow, Enabled: true,
+	}
+	if err := global.DB.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	if err := svc.UpdateRule(request.WAFRuleUpdate{
+		ID: legacy.ID, Name: "legacy", Priority: 10,
+		MatchType: "ua", MatchValue: "Mozilla", MatchOp: "contains",
+		Action: model.WAFActionAllow, Enabled: true, Remark: "edited",
+	}); err != nil {
+		t.Fatalf("存量 allow+ua 改备注不应被拒: %v", err)
+	}
+
+	// 把 deny+ua 改成 allow+ua：必须拒绝，否则就是绕过限制的后门。
+	other := model.WAFRule{
+		Name: "deny-ua", Scope: model.WAFScopeGlobal, Priority: 20,
+		MatchType: "ua", MatchValue: "curl", MatchOp: "contains",
+		Action: model.WAFActionDeny, Enabled: true,
+	}
+	if err := global.DB.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	err := svc.UpdateRule(request.WAFRuleUpdate{
+		ID: other.ID, Name: "deny-ua", Priority: 20,
+		MatchType: "ua", MatchValue: "curl", MatchOp: "contains",
+		Action: model.WAFActionAllow, Enabled: true,
+	})
+	if err == nil {
+		t.Fatal("deny+ua 改成 allow+ua 应被拒绝")
+	}
+}
+
+func TestMarkFalsePositiveRejectsEmptyPath(t *testing.T) {
+	setupWAFTestDB(t)
+	log := model.WAFLog{
+		WebsiteID: 1, IP: "7.7.7.7", Path: "",
+		AttackType: "sqli", Action: model.WAFActionDeny,
+	}
+	if err := global.DB.Create(&log).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	if err := svc.MarkFalsePositive(request.WAFFalsePositiveOp{LogID: log.ID}); err == nil {
+		t.Fatal("日志无 path 时不应把整个 IP 放行")
+	}
+	var count int64
+	global.DB.Model(&model.WAFRule{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("不应生成任何规则，实际 %d 条", count)
+	}
+	var got model.WAFLog
+	global.DB.First(&got, log.ID)
+	if got.FalsePositive {
+		t.Fatal("操作失败时不应把日志标注为已处理")
+	}
+}

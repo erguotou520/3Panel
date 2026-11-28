@@ -25,11 +25,20 @@ local function uri_bucket(uri)
 end
 
 -- cc_conf: {limit=100, window=60, action="deny"|"challenge"|"log", byUri=true/false}
+-- relax_factor: 已通过 JS 挑战的请求使用的阈值放大倍数（默认 1 = 不放大）。
+--   挑战 cookie 只应「降低惩罚」而不是「免检」：旧实现直接在 access.lua 里
+--   用 `not challenge.passed()` 整体跳过 CC，脚本请求一次拿到 cookie 就能
+--   免检一小时。这里把计数保留下来，只把阈值放大。
 -- 返回 nil（未超限）或 "deny"/"challenge"/"log"
 -- 注意：ngx.shared 只接受 string/number/boolean，计数器必须 JSON 序列化后存储
-function _M.check(cc_conf)
+function _M.check(cc_conf, relax_factor)
     if not cc_conf or not cc_conf.limit or cc_conf.limit <= 0 then
         return nil
+    end
+    local limit = cc_conf.limit
+    if relax_factor and relax_factor > 1 then
+        limit = math.floor(limit * relax_factor)
+        if limit < cc_conf.limit then limit = cc_conf.limit end
     end
     if not dict then
         ngx.log(ngx.ERR, "[waf] shared dict waf_dict missing, cc disabled")
@@ -60,7 +69,7 @@ function _M.check(cc_conf)
         ngx.log(ngx.ERR, "[waf] cc counter failed: ", tostring(err))
         return nil
     end
-    if count > cc_conf.limit then
+    if count > limit then
         return cc_conf.action or "deny"
     end
     return nil

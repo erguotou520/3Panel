@@ -84,7 +84,8 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 本轮为 P2/P3 修复轮，Go 控制面、Lua 数据面、前端三组并行完成；Go 全量 `go test ./...` 通过、Lua `waf_test.lua` 628 passed。**完整清单与逐条验证见 [`../audit-waf/WAF修复与验证.md`](../audit-waf/WAF修复与验证.md) 第 4 节**，此处仅列与本文能力判断相关的要点：
 
 - 已修（摘）：CSV 公式注入、Webhook SSRF 加固、`IngestLogs` 流式+上限、站点级 `log` 规则短路全局名单、`waflog` 写失败不推进游标、challenge token 正则兼容标准 base64、Webhook 加签 secret 加密入库、规则 `matchValue` 后端按 `matchType` 校验、GeoIP.mmdb 下载校验与原子落盘、Lua 模块原子写、非法 regex/expr 规则打 WARN、前端 10 项。
-- **仍未修 / 需决策的遗留**（勿写成已实现）：challenge 一次性 nonce 与通过挑战后跳过 CC 计数；多租户共享挂载可读全平台 WAF 规则；`dict` 满时 CC/日志仍 fail-open；allow 白名单可匹配客户端可伪造维度；`rules.json` 不可读/dict 写失败时 fail-open；日志队列独立 dict；`waf_test.lua` 的 ngx stub 仍缺 `ngx.re`（生产 PCRE 分支未被单测覆盖）；**`redirect` 动作后端/数据面/前端全链路未实现**；以及两处仅缓解未根治的项（P3-11 缺 path 时仍生成整 IP allow、P2-12 审计注解仅覆盖写操作）。
+- 第三轮（2026-11-28）再收口三处：challenge 通过后不再整体跳过 CC（改为阈值放大 10 倍，超限直接拦截；cookie 3600s→900s 并绑定 host）、新建 allow 规则禁止匹配 UA/cookie/referer/header 等可伪造维度、日志缺 `path` 时不再降级为整 IP 加白。Lua `waf_test.lua` 现 737 passed。
+- **仍未修 / 需决策的遗留**（勿写成已实现）：多租户共享挂载可读全平台 WAF 规则；`dict` 满时 CC/日志仍 fail-open；`rules.json` 不可读/dict 写失败时 fail-open；日志队列独立 dict（P2-11）；challenge 一次性 nonce（已改为挑战后仍计数，nonce 需服务端状态）；**`redirect` 动作后端/数据面/前端全链路未实现**；P2-12 审计注解仅覆盖写操作。单测里的 `ngx.re` 是 Lua pattern 近似实现（只覆盖分支），真实 PCRE 语义仍由 `e2e_smoke.sh` 验证。
 
 ---
 
@@ -117,7 +118,7 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
   - `[已实现]` 生效动作：拦截 / 放行 / 仅记录
   - `[已实现]` 名单生效优先级：白名单 > 黑名单 > 检测引擎（命中白名单直接放行并跳过检测）
   - `[已实现]` 临时名单：支持 TTL（如封禁 24 小时自动解除），适用于人工处置与自动封禁联动
-  - `[部分实现]` 遗留风险：allow 白名单可匹配 UA/cookie/referer 等客户端可伪造维度（限制会破坏现有功能，未修，见 §0 遗留）
+  - `[已实现]` allow 规则禁止匹配 UA/cookie/referer/header 等客户端可伪造维度（新建或改成该组合会被拒绝；存量规则保留可编辑，见 §0）
 - `[部分实现]` **拦截与放行**
   - `[已实现]` 拦截动作：直接拒绝（4xx）、挑战验证（JS 挑战 / Cookie 验证）
   - `[未实现]` 拦截动作：**重定向（`redirect`）后端 / 数据面 / 前端全链路均未实现**；动作枚举仅 `allow`/`deny`/`log`/`challenge`
@@ -137,7 +138,7 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 - `[部分实现]` GeoIP / ASN 维度策略：GeoIP 归属地已实现；封禁国家/IDC 网段策略与 ASN 联动未完整（第二轮补了 `GeoIP.mmdb` 下载校验，`geo_resolver` 区分缺失/损坏）
 - `[规划中]` API 资产自动发现与参数基线，偏离基线告警
 - `[部分实现]` 规则热更新：本地 `rules.json` 定时热加载（5s TTL）已实现；**远程规则订阅源未实现**（当前只有 IP 名单订阅，不是规则订阅）
-- `[部分实现]` CC 防护：QPS 限流已实现；慢速攻击识别、挑战降级不完整（`dict` 满时仍 fail-open，见 §0 遗留）
+- `[部分实现]` CC 防护：QPS 限流已实现；挑战通过后不再跳过计数（阈值放大 10 倍，超限直接拦截）；慢速攻击识别未实现；`dict` 满时仍 fail-open（见 §0 遗留）
 - `[未实现]` 虚拟补丁：针对公开 CVE 的临时拦截规则（**当前无 CVE 规则热更新 / 虚拟补丁引擎**；§0 的"按路径模板聚合虚拟补丁"仅为规划方向）
 
 #### 协议覆盖（设计稿，随 P1 完成）
@@ -158,7 +159,7 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 #### 误报处理工作流（随 P1 完成）
 
 - `[部分实现]` 误报上报入口：日志页一键标记误报；"自动生成工单"未实现
-- `[部分实现]` 临时放行：误报处置期间对命中规则/路径组合生成 TTL 放行项（第二轮 P3-11 已修"静默降级为整 IP 放行"，但日志缺 path 时仍可能生成整 IP allow，见 §0 遗留）
+- `[已实现]` 临时放行：误报处置期间对命中规则/路径组合生成 TTL 放行项（P3-11 已修：`path` 含引号或缺失时返回明确错误，不再降级为整 IP 放行）
 - `[规划中]` 规则热修：管理员可临时禁用单条规则（带原因记录），远程规则更新修复后灰度恢复
 - `[规划中]` 灰度恢复流程：恢复前先对历史误报样本重放验证，确认不误杀再全量生效
 

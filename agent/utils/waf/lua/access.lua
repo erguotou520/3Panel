@@ -20,6 +20,12 @@ local ngx_say = ngx.say
 local ngx_exit = ngx.exit
 local rules_started = false
 
+-- 已通过 JS 挑战的请求，CC 阈值放大倍数。
+-- 挑战 cookie 的语义是「这是一个会执行 JS 的浏览器」，用来降低误伤，
+-- 不构成免检通行证。正常页面加载几十个静态资源，10 倍阈值足够覆盖；
+-- 超限后不再重复下发挑战页（会 reload 死循环），直接按 action 处置。
+local CC_CHALLENGE_RELAX = 10
+
 local function client_ip()
     -- OpenResty 是受保护站点的流量入口。未经 real_ip 模块可信代理校验的
     -- X-Forwarded-For 可由客户端伪造，因此日志与规则统一使用 remote_addr。
@@ -565,16 +571,30 @@ local function access_main()
         end
     end
 
-    -- 3. CC 防护（挑战已通过的请求直接放行）
+    -- 3. CC 防护
+    -- 挑战通过的请求仍然计数，只把阈值放大到 CC_CHALLENGE_RELAX 倍。
+    -- 旧实现 `if cc_conf and not challenge.passed()` 会把整段 CC 跳过：
+    -- challenge.respond() 无条件签发、有效期一小时，脚本请求一次拿到 cookie
+    -- 就能在一小时内无限量请求，CC 防护对任何会存 cookie 的工具完全失效。
     local cc_conf = state.site and state.site.cc
-    if cc_conf and not challenge.passed() then
-        local verdict = cc.check(cc_conf)
+    if cc_conf then
+        local challenge_passed = challenge.passed()
+        local relax = challenge_passed and CC_CHALLENGE_RELAX or 1
+        local verdict = cc.check(cc_conf, relax)
         if verdict == "deny" then
-            log_event("deny", "cc", "cc", nil, "rate limit exceeded", start_ms)
+            log_event("deny", "cc", "cc", nil,
+                challenge_passed and "rate limit exceeded after challenge" or "rate limit exceeded", start_ms)
             if not inspect_only then return deny(site_cfg) end
         elseif verdict == "challenge" then
-            log_event("challenge", "cc", "cc", nil, "rate limit, issuing js challenge", start_ms)
-            if not inspect_only then return challenge.respond() end
+            if challenge_passed then
+                -- 已经通过挑战还超限：再下发挑战页会让浏览器 reload 死循环，
+                -- 按拦截处理，并把「挑战后仍超限」写进日志便于区分误伤与攻击。
+                log_event("deny", "cc", "cc", nil, "rate limit exceeded after challenge", start_ms)
+                if not inspect_only then return deny(site_cfg) end
+            else
+                log_event("challenge", "cc", "cc", nil, "rate limit, issuing js challenge", start_ms)
+                if not inspect_only then return challenge.respond() end
+            end
         elseif verdict == "log" then
             log_event("log", "cc", "cc", nil, "rate limit (monitor)", start_ms)
         end
