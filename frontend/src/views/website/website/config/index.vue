@@ -34,7 +34,13 @@
                     <Basic :website="website" v-if="index === 'basic' && website.id" :heightDiff="320"></Basic>
                     <Log :id="id" v-if="index === 'log'"></Log>
                     <Resource :id="id" v-if="index === 'resource'"></Resource>
-                    <Waf :website-id="id" :waf-enabled="website.wafEnabled" v-if="index === 'waf' && website.id"></Waf>
+                    <Waf
+                        :website-id="id"
+                        :waf-enabled="website.wafEnabled"
+                        :show-enable-button="true"
+                        v-if="index === 'waf' && website.id"
+                        @waf-enabled="onWAFEnabled"
+                    ></Waf>
                 </MainDiv>
             </template>
         </LayoutContent>
@@ -83,6 +89,12 @@ watch(index, (curr, old) => {
 
 const changeTab = (index: string) => {
     routerToNameWithParams('WebsiteConfig', { id: id.value, tab: index });
+};
+
+// 站点设置页签没有外层 WAF 总开关，子组件在空状态里直接调用
+// operateWebsiteWAF 开启成功后发此事件，刷新 website.wafEnabled 让配置视图出现。
+const onWAFEnabled = () => {
+    website.value.wafEnabled = true;
 };
 
 onMounted(async () => {

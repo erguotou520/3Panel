@@ -2646,6 +2646,144 @@ do
         sem.inspect("<script>alert(1)</script>", nil, {header = "cookie"}) ~= nil)
 end
 
+-- ==================== 2026-11-12 数据面缺陷回归（P3-5 / P3-6 / P2-1 / P2-11 / P3-2 / P3-3） ====================
+print("=== 2026-11-12 数据面缺陷回归 ===")
+
+-- P3-6：cc.challenge_passed 死代码已删除（判断标准与 challenge.lua 矛盾）。
+do
+    local cc = require("waf.cc")
+    check("P3-6 cc.challenge_passed 死代码已删除", cc.challenge_passed == nil)
+end
+
+-- P3-5：签发侧为标准 base64（含 '+' '/'），旧正则不接受，约半数合法
+-- cookie 首次解析即失败。测试 stub 的 encode_base64 把非 %w 替换成 '_'，
+-- 掩盖了此问题，这里临时覆盖成标准 base64 字符集的输出。
+do
+    local saved_b64 = ngx.encode_base64
+    ngx.encode_base64 = function(value, no_padding)
+        return "a+b/c+d/e+f" -- 标准 base64，含 '+' 和 '/'
+    end
+    reset_state()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.http_user_agent = "browser"
+    T.vars.waf_challenge_secret = "test-secret"
+    local challenge = require("waf.challenge")
+    pcall(function() challenge.respond() end)
+    local signed_cookie = T.resp_headers
+        and tostring(T.resp_headers["Set-Cookie"]):match("waf_challenge=([^;]+)")
+    check("P3-5 签发的 cookie 含标准 base64 字符 + /",
+        signed_cookie ~= nil
+        and signed_cookie:find("+", 1, true) ~= nil
+        and signed_cookie:find("/", 1, true) ~= nil)
+    T.vars.cookie_waf_challenge = signed_cookie
+    check("P3-5 含 + / 的签名能通过 passed()", challenge.passed() == true)
+    T.vars.cookie_waf_challenge = tostring(math.floor(T.now) - 1) .. ".a+b/c"
+    check("P3-5 过期 token 仍拒绝", challenge.passed() == false)
+    T.vars.cookie_waf_challenge = signed_cookie:gsub("%+", "Z", 1)
+    check("P3-5 篡改签名仍拒绝", challenge.passed() == false)
+    ngx.encode_base64 = saved_b64
+end
+
+-- P2-1：站点 log（仅监控）不应短路，否则全局 IP deny 黑名单失效。
+rules_scenario("P2-1 站点 log 不屏蔽全局 IP deny", {
+    global = {rules = {{id = 1, name = "g-deny", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "deny", enabled = true}}},
+    sites = {["1"] = {rules = {{id = 2, name = "s-log", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true}}}},
+}, base_dims, function(res) return res and res.action == "deny" and res.rule.name == "g-deny" end)
+
+rules_scenario("P2-1 站点 log 遇全局 allow 时仍放行", {
+    global = {rules = {{id = 1, name = "g-allow", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "allow", enabled = true}}},
+    sites = {["1"] = {rules = {{id = 2, name = "s-log", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true}}}},
+}, base_dims, function(res) return res and res.action == "allow" and res.rule.name == "g-allow" end)
+
+rules_scenario("P2-1 无全局规则时站点 log 原样返回", {
+    global = {rules = {}},
+    sites = {["1"] = {rules = {{id = 2, name = "s-log", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true}}}},
+}, base_dims, function(res) return res and res.action == "log" and res.rule.name == "s-log" end)
+
+-- 站点 allow/deny 仍短路覆盖全局（保持原行为）。
+rules_scenario("P2-1 站点 deny 仍覆盖全局 allow", {
+    global = {rules = {{id = 1, name = "g-allow", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "allow", enabled = true}}},
+    sites = {["1"] = {rules = {{id = 2, name = "s-deny", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "deny", enabled = true}}}},
+}, base_dims, function(res) return res and res.action == "deny" and res.rule.name == "s-deny" end)
+
+rules_scenario("P2-1 站点 allow 仍覆盖全局 deny", {
+    global = {rules = {{id = 1, name = "g-deny", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "deny", enabled = true}}},
+    sites = {["1"] = {rules = {{id = 2, name = "s-allow", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "allow", enabled = true}}}},
+}, base_dims, function(res) return res and res.action == "allow" and res.rule.name == "s-allow" end)
+
+-- P3-2 / P3-3：非法 regex / expr 规则仍不命中、不报错。
+rules_scenario("P3-2 非法 regex 仍不命中", {global = {rules = {
+    {id = 1, name = "r-bad", priority = 10, match_type = "path", match_value = "(unclosed", match_op = "regex", action = "deny", enabled = true},
+}}}, base_dims, function(res) return res == nil end)
+rules_scenario("P3-3 非法 expr 仍不命中", {global = {rules = {
+    {id = 1, name = "e-bad", priority = 10, match_type = "expr", match_value = 'ip frobnicate "x"', match_op = "exact", action = "deny", enabled = true},
+}}}, base_dims, function(res) return res == nil end)
+
+do
+    -- 告警去重：同一条非法表达式连续求值多次，只产生一条 WARN，且不抛错。
+    reset_state()
+    reset_modules()
+    local expr = require("waf.expr")
+    local dims = {ip = "1.2.3.4", path = "/", method = "GET", ua = "", referer = "", cookie = ""}
+    local log_calls = 0
+    local saved_log = ngx.log
+    ngx.log = function() log_calls = log_calls + 1 end
+    local all_ok = true
+    for i = 1, 5 do
+        local ok, res = pcall(expr.eval, 'ip frobnicate "x"', dims)
+        all_ok = all_ok and ok and res == false
+    end
+    ngx.log = saved_log
+    check("P3-3 非法 expr 求值不抛错且仍不命中", all_ok == true)
+    check("P3-3 非法 expr 告警去重（多次仅一条 WARN）", log_calls == 1)
+end
+
+-- P2-11：写盘失败不删队列项、不推进游标，下一轮重试不丢事件。
+do
+    reset_state()
+    reset_modules()
+    T.vars.waf_site_id = "1"
+    T.vars.waf_log_path = "/tmp/waf_test_events.log"
+    os.remove("/tmp/waf_test_events.log")
+    local waflog = require("waf.waflog")
+    local dict = ngx.shared.waf_dict
+
+    local real_open = io.open
+    local failing = {
+        write = function() return nil, "simulated disk full" end,
+        close = function() return false, "simulated close failure" end,
+    }
+    io.open = function(p, mode)
+        if mode == "a" then return failing end
+        return real_open(p, mode)
+    end
+
+    local ok = waflog.emit({websiteId = 1, attackType = "sqli", action = "deny", ip = "1.2.3.4"})
+    check("P2-11 写失败时 emit 入队/排程成功", ok == true)
+    check("P2-11 写失败不推进游标", (tonumber(dict:get("waf:log:cursor")) or 0) == 0)
+    check("P2-11 写失败不删队列项", dict:get("waf:log:1") ~= nil)
+    check("P2-11 写失败清除排程标记以便重试", dict:get("waf:log:scheduled") == nil)
+    local f0 = real_open("/tmp/waf_test_events.log", "r")
+    check("P2-11 写失败未写入半截日志", f0 == nil or f0:read("*l") == nil)
+    if f0 then f0:close() end
+
+    -- 恢复真实 io.open，再 emit 会重新排程 flush，从同一 cursor 整批重跑。
+    io.open = real_open
+    waflog.emit({websiteId = 1, attackType = "xss", action = "deny", ip = "5.6.7.8"})
+    local f = real_open("/tmp/waf_test_events.log", "r")
+    local n, first = 0, nil
+    if f then
+        for line in f:lines() do n = n + 1; if n == 1 then first = line end end
+        f:close()
+    end
+    check("P2-11 重试后两条事件都落盘", n == 2)
+    check("P2-11 重试后游标推进到 2", tonumber(dict:get("waf:log:cursor")) == 2)
+    check("P2-11 重试后清空队列项", dict:get("waf:log:1") == nil and dict:get("waf:log:2") == nil)
+    local first_evt = first and json.decode(first)
+    check("P2-11 写失败那次的事件确已补写", first_evt ~= nil and first_evt.attackType == "sqli")
+    io.open = real_open
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.remove(RULES_FILE)
 if fail > 0 then os.exit(1) end

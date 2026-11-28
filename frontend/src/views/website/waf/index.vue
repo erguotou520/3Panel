@@ -119,9 +119,13 @@ const selectWebsite = (id: number) => {
 const openConfig = (website: Website.WebsiteDTO) => {
     websiteId.value = website.id;
     syncWafEnabled();
+    // activeTab 由子组件的 tab-change 驱动；从 iplist 返回后若残留 'iplist'，
+    // showSitePicker 会算成 false，再进设置时站点选择器与总开关都消失。
+    activeTab.value = 'protect';
     view.value = 'config';
 };
 const backToList = () => {
+    activeTab.value = 'protect';
     view.value = 'list';
 };
 

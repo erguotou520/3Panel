@@ -2837,6 +2837,161 @@
 		"formatZH": "扫描系统垃圾文件",
 		"formatEN": "scan System Junk Files"
 	},
+	"/waf/cc/update": {
+		"bodyKeys": [
+			"websiteId",
+			"enabled"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "更新站点 CC 防护配置 [websiteId]",
+		"formatEN": "Update CC protection config for site [websiteId]"
+	},
+	"/waf/ip-groups/:id/delete": {
+		"bodyKeys": [],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "删除 WAF IP 组",
+		"formatEN": "Delete WAF IP group"
+	},
+	"/waf/ip-groups/create": {
+		"bodyKeys": [
+			"name",
+			"scope"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "创建 WAF IP 组 [name]",
+		"formatEN": "Create WAF IP group [name]"
+	},
+	"/waf/ip-groups/update": {
+		"bodyKeys": [
+			"id",
+			"name"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "更新 WAF IP 组 [name]",
+		"formatEN": "Update WAF IP group [name]"
+	},
+	"/waf/iplist/sync": {
+		"bodyKeys": [],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "立即更新 IP 黑名单",
+		"formatEN": "Sync IP blocklist now"
+	},
+	"/waf/iplist/update": {
+		"bodyKeys": [
+			"enabled"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "保存 IP 黑名单订阅设置",
+		"formatEN": "Save IP blocklist subscription settings"
+	},
+	"/waf/logs/export": {
+		"bodyKeys": [
+			"format"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "导出 WAF 攻击日志 [format]",
+		"formatEN": "Export WAF attack logs [format]"
+	},
+	"/waf/logs/false-positive": {
+		"bodyKeys": [
+			"logId"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "标记 WAF 日志为误报 [logId]",
+		"formatEN": "Mark WAF log as false positive [logId]"
+	},
+	"/waf/logs/rule": {
+		"bodyKeys": [
+			"logId",
+			"action"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "从 WAF 日志创建规则 [logId] [action]",
+		"formatEN": "Create WAF rule from log [logId] [action]"
+	},
+	"/waf/option/update": {
+		"bodyKeys": [
+			"websiteId",
+			"mode"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "更新站点 WAF 防护策略 [websiteId]",
+		"formatEN": "Update WAF protection options for site [websiteId]"
+	},
+	"/waf/rules": {
+		"bodyKeys": [
+			"name",
+			"action"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "创建 WAF 规则 [name] [action]",
+		"formatEN": "Create WAF rule [name] [action]"
+	},
+	"/waf/rules/:id": {
+		"bodyKeys": [],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "删除 WAF 规则",
+		"formatEN": "Delete WAF rule"
+	},
+	"/waf/rules/reorder": {
+		"bodyKeys": [],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "调整 WAF 规则优先级",
+		"formatEN": "Reorder WAF rules"
+	},
+	"/waf/rules/update": {
+		"bodyKeys": [
+			"id",
+			"name",
+			"action"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "更新 WAF 规则 [name] [action]",
+		"formatEN": "Update WAF rule [name] [action]"
+	},
+	"/waf/webhook/test": {
+		"bodyKeys": [
+			"method"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "测试发送 WAF Webhook 通知 [method]",
+		"formatEN": "Send WAF webhook test message [method]"
+	},
+	"/waf/webhook/update": {
+		"bodyKeys": [
+			"method",
+			"enable"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "保存 WAF Webhook 通知设置 [method]",
+		"formatEN": "Save WAF webhook settings [method]"
+	},
+	"/waf/website/op": {
+		"bodyKeys": [
+			"websiteId",
+			"operate"
+		],
+		"paramKeys": [],
+		"beforeFunctions": [],
+		"formatZH": "[operate] 站点 [websiteId] 的 WAF",
+		"formatEN": "[operate] WAF for site [websiteId]"
+	},
 	"/websites": {
 		"bodyKeys": [
 			"alias"

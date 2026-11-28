@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -58,7 +59,7 @@ func deployLuaModules(luaFiles map[string][]byte, hostWebsiteDir string, skipUnc
 				continue
 			}
 		}
-		if err := os.WriteFile(dest, content, 0644); err != nil {
+		if err := atomicWriteFile(dest, content, 0644); err != nil {
 			return changed, err
 		}
 		changed = true
@@ -413,17 +414,33 @@ func ExportRules(rules []model.WAFRule, ccConfigs []model.WAFCCConfig, options [
 		return err
 	}
 	target := filepath.Join(dir, "rules.json")
-	tmp, err := os.CreateTemp(dir, "rules-*.json.tmp")
+	return atomicWriteFile(target, content, 0644)
+}
+
+// atomicWriteFile 把 content 原子写入 path：先写同目录的临时文件并 Sync，
+// 再 Rename 覆盖。这样 nginx reload 期间 worker 不会 require 到写了一半的
+// Lua 模块，也不会读到半截 rules.json。临时文件建在同目录保证 Rename 不跨
+// 文件系统；任何一步失败都清理临时文件，path 保持原内容不变。
+//
+// 拆出 reader 版本是为了在单测里注入「读到一半失败」，验证目标文件不受影响：
+// atomicWriteFile 本身只是把 content 包成一个不会失败的 bytes.Reader。
+func atomicWriteFile(path string, content []byte, perm os.FileMode) error {
+	return atomicWriteReader(path, bytes.NewReader(content), perm)
+}
+
+func atomicWriteReader(path string, src io.Reader, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(content); err != nil {
+	if _, err := io.Copy(tmp, src); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -434,7 +451,7 @@ func ExportRules(rules []model.WAFRule, ccConfigs []model.WAFCCConfig, options [
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, target)
+	return os.Rename(tmpName, path)
 }
 
 // ExportOptions 是导出的可选输入。用单一结构体而不是两个可变参数：

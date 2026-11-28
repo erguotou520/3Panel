@@ -12,13 +12,11 @@ import (
 	"github.com/3panel-dev/3panel/agent/constant"
 )
 
-// 上游拒绝时必须把 errcode/errmsg 带出来。
-//
-// 钉钉的关键词不匹配（310000）、签名校验失败，企微的机器人被移出群，
-// 最终都表现在这一个响应体里。只回一句「provider rejected response」的话，
-// 用户看到的就是「配了通知但一条也收不到」，且没有任何可自查的线索 ——
-// 现场就是这么卡住的：手工 curl 一次才看到「关键词不匹配」。
-func TestSendWebhookSurfacesProviderError(t *testing.T) {
+// 上游拒绝时仍要返回错误并带出 errcode 供自查，但 errmsg 原文来自上游响应
+// 体（可能是内网自建服务），会经 ErrorWithDetail 回显前端，必须脱敏 ——
+// 只能保留可安全展示的数字摘要与固定提示，不得回显原文。
+func TestSendWebhookRedactsProviderError(t *testing.T) {
+	allowWAFTestLoopback(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"errcode":310000,"errmsg":"keywords not in content"}`))
@@ -36,13 +34,14 @@ func TestSendWebhookSurfacesProviderError(t *testing.T) {
 	if !strings.Contains(err.Error(), "310000") {
 		t.Errorf("错误信息应包含 errcode，实际 %q", err.Error())
 	}
-	if !strings.Contains(err.Error(), "keywords not in content") {
-		t.Errorf("错误信息应包含上游 errmsg，实际 %q", err.Error())
+	if strings.Contains(err.Error(), "keywords not in content") {
+		t.Errorf("上游 errmsg 原文不应外泄，实际 %q", err.Error())
 	}
 }
 
 // errcode=0 表示发送成功，不能被当成失败。
 func TestSendWebhookAcceptsOkResponse(t *testing.T) {
+	allowWAFTestLoopback(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
 	}))
@@ -54,8 +53,9 @@ func TestSendWebhookAcceptsOkResponse(t *testing.T) {
 	}
 }
 
-// 飞书用的是 code/msg，报错同样要带出来。
-func TestSendWebhookSurfacesFeishuError(t *testing.T) {
+// 飞书用的是 code/msg：code 要带出，msg 原文同样必须脱敏。
+func TestSendWebhookRedactsFeishuError(t *testing.T) {
+	allowWAFTestLoopback(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":19021,"msg":"sign match fail"}`))
 	}))
@@ -63,8 +63,14 @@ func TestSendWebhookSurfacesFeishuError(t *testing.T) {
 
 	payload, _ := BuildWebhookPayload(constant.FeiShu, "title", "text", "")
 	err := SendWithOptions(Options{Method: constant.FeiShu, URL: srv.URL}, payload, nil)
-	if err == nil || !strings.Contains(err.Error(), "sign match fail") {
-		t.Fatalf("应带出飞书 msg，实际 %v", err)
+	if err == nil {
+		t.Fatal("code!=0 应返回错误")
+	}
+	if !strings.Contains(err.Error(), "19021") {
+		t.Errorf("错误信息应包含 code，实际 %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "sign match fail") {
+		t.Errorf("飞书 msg 原文不应外泄，实际 %q", err.Error())
 	}
 }
 
@@ -161,6 +167,7 @@ func TestKeywordPrefixOnlyAppliesToKeywordAuth(t *testing.T) {
 
 // 端到端：加签模式下发给测试服务器的请求应带 timestamp/sign 且不带关键词。
 func TestSendWithOptionsSignsRequest(t *testing.T) {
+	allowWAFTestLoopback(t)
 	var gotQuery string
 	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

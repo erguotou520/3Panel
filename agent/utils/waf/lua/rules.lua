@@ -107,6 +107,24 @@ end
 
 local match_ops = {}
 
+-- 非法规则（regex / expr）求值失败告警去重：
+-- 规则失效原本是静默的（一律不命中），运维无从得知配置写错。
+-- 这里在失败点打 WARN，但每个 worker 内按「规则原文」去重，
+-- 避免热路径上每个请求刷屏；上限防止去重表无限增长。
+-- 告警只做可观测，不改变「不命中」的判定语义。
+local warned_rules = {}
+local warned_rules_n = 0
+local MAX_WARNED_RULES = 256
+local function warn_invalid_rule(kind, value, reason)
+    local key = kind .. ":" .. tostring(value)
+    if warned_rules[key] then return end
+    if warned_rules_n >= MAX_WARNED_RULES then return end
+    warned_rules[key] = true
+    warned_rules_n = warned_rules_n + 1
+    ngx.log(ngx.WARN, "[waf] invalid ", kind, " rule ignored (never matches): ",
+        tostring(reason), " value=", tostring(value))
+end
+
 local PATTERN_MAGIC = {["^"] = true, ["$"] = true, ["("] = true, [")"] = true, ["%"] = true, ["."] = true, ["["] = true, ["]"] = true, ["+"] = true, ["-"] = true}
 
 match_ops.exact = function(v, p) return v == p end
@@ -126,11 +144,25 @@ end
 match_ops.regex = function(v, p)
     if not v then return false end
     if ngx.re and ngx.re.find then
-        local from = ngx.re.find(v, p, "jo")
+        -- ngx.re.find 对非法 PCRE 不抛异常，而是返回 nil + 错误串；
+        -- 成功匹配时第二/三返回值是位置(number)/nil，无匹配时为 nil。
+        -- 据此识别「规则写错」并告警，同时仍返回 false（不命中）。
+        local from, second, third = ngx.re.find(v, p, "jo")
+        local err = (from == nil and type(second) == "string" and second)
+            or (type(third) == "string" and third)
+        if err then
+            warn_invalid_rule("regex", p, err)
+            return false
+        end
         return from ~= nil
     end
     local ok, res = pcall(function() return v:match(p) ~= nil end)
-    return ok and res
+    if not ok then
+        -- res 此刻是 Lua 的报错文本（如 unfinished capture）
+        warn_invalid_rule("regex", p, res)
+        return false
+    end
+    return res
 end
 
 -- 负向（不等于）操作符：语义是「不满足正向条件时命中」。
@@ -299,7 +331,12 @@ local function rule_hit(rule, dims)
     elseif mt == "expr" then
         -- 表达式走受限求值器
         local ok, res = pcall(require("waf.expr").eval, mv, dims)
-        return ok and res == true
+        if not ok then
+            -- res 是 pcall 捕获的异常文本（求值器自身出错）
+            warn_invalid_rule("expr", mv, res)
+            return false
+        end
+        return res == true
     end
     return false
 end
@@ -580,14 +617,26 @@ function _M.check(state)
     dims.ip_groups = state.ip_groups
     dims.geo = state.geo
     dims.geo_ranges = state.geo_ranges
-    -- 站点级优先：站点名单有任何命中（allow 或 deny 类）即返回，不再看全局
+    -- 站点级优先，但 action=log（仅监控）不短路：
+    -- 站点名单命中 allow/deny/challenge 时直接返回，保持「站点覆盖全局」的原语义；
+    -- 而 log 只做记录、不拦截，若也短路，站点里一条 log 规则命中就会让
+    -- 全局 IP deny 黑名单永远执行不到（P2-1）。站点 log 时继续评估全局层，
+    -- 全局层给出明确拦截/放行时优先返回，否则把站点 log 原样返回保留监控记录。
+    local site_res
     if state.site then
-        local site_res = eval_layer(site_compiled, site_rules, dims)
-        if site_res then
+        site_res = eval_layer(site_compiled, site_rules, dims)
+        if site_res and site_res.action ~= "log" then
             return site_res
         end
     end
-    return eval_layer(state.global_compiled, global_rules, dims)
+    local global_res = eval_layer(state.global_compiled, global_rules, dims)
+    if global_res and global_res.action ~= "log" then
+        return global_res
+    end
+    if site_res then
+        return site_res
+    end
+    return global_res
 end
 
 -- 站点级扫描探测阈值：rules.json 中 sites[sid].probe = {enabled, maxURIs, window, maxRPS}

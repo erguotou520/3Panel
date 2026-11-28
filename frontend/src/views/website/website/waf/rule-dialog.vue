@@ -8,11 +8,21 @@
             <el-form-item :label="$t('commons.table.name')" prop="name" :rules="rules.required">
                 <el-input v-model="form.name" />
             </el-form-item>
+            <!-- 编辑态后端 WAFRuleUpdate 不含 Scope/WebsiteID，传了也会被 gin 静默忽略。
+                 这里是假控件：改成只读展示并提示，避免用户以为改作用域已生效。 -->
             <el-form-item :label="$t('website.wafScope')">
-                <el-radio-group v-model="form.scope">
+                <el-radio-group v-if="!isEdit" v-model="form.scope">
                     <el-radio value="site">site</el-radio>
                     <el-radio value="global">global</el-radio>
                 </el-radio-group>
+                <template v-else>
+                    <el-tag size="small" type="info">
+                        {{ $t(form.scope === 'site' ? 'website.wafScopeSite' : 'website.wafScopeGlobal') }}
+                    </el-tag>
+                    <div class="text-xs text-gray-400 mt-1">
+                        {{ $t('website.wafScopeImmutableTip') }}
+                    </div>
+                </template>
             </el-form-item>
             <el-form-item :label="$t('website.wafMatchType')">
                 <el-select v-model="form.matchType">
@@ -62,6 +72,9 @@
                     <el-radio value="deny">deny</el-radio>
                     <el-radio value="allow">allow</el-radio>
                     <el-radio value="log">log</el-radio>
+                    <!-- DTO 已支持 challenge；不加 redirect（后端/数据面未实现）。
+                         与 CC 动作下拉一致，沿用英文原值作为标签。 -->
+                    <el-radio value="challenge">challenge</el-radio>
                 </el-radio-group>
             </el-form-item>
 
@@ -77,6 +90,9 @@
             </el-form-item>
             <el-form-item :label="$t('website.wafPriority')">
                 <el-input-number v-model="form.priority" :min="1" :max="9999" />
+            </el-form-item>
+            <el-form-item :label="$t('commons.table.description')">
+                <el-input v-model="form.remark" type="textarea" :rows="2" />
             </el-form-item>
         </el-form>
         <template #footer>
@@ -129,6 +145,7 @@ const form = reactive<any>({
     priority: 100,
     enabled: true,
     keepInspecting: false,
+    remark: '',
 });
 const rules = reactive({
     required: [{ required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' }],
@@ -186,6 +203,8 @@ const acceptParams = (params: { websiteId: number; rule: any; ipGroups?: any[] }
         priority: params.rule?.priority || 100,
         enabled: params.rule?.enabled ?? true,
         keepInspecting: params.rule?.keepInspecting ?? false,
+        // 后端 update 无条件写 rule.Remark = req.Remark，不回填会把原备注抹掉。
+        remark: params.rule?.remark || '',
     });
     drawerVisible.value = true;
 };

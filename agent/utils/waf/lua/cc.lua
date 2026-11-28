@@ -66,14 +66,6 @@ function _M.check(cc_conf)
     return nil
 end
 
--- 挑战通过标记
-function _M.challenge_passed()
-    local ok, passed = pcall(function()
-        return ngx.var.cookie_waf_challenge == "ok"
-    end)
-    return ok and passed
-end
-
 -- 启动自检：cc 计数器依赖 lua_shared_dict waf_dict。
 --
 -- waf.conf 里 `lua_shared_dict waf_dict 32m` 若被注释掉或改名，check() 会在

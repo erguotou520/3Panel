@@ -427,12 +427,27 @@ func TestCreateGeoAndIPGroupRules(t *testing.T) {
 	setupWAFTestDB(t)
 	svc := newIPGroupSvc()
 
-	for _, mt := range []string{"geo", "ip_group"} {
+	// ip_group 规则引用的组必须真实存在：数据面按组名查 CIDR，
+	// 引用不存在的组等于规则永不命中，service 层会拒绝这种配置。
+	if err := global.DB.Create(&model.WAFIPGroup{
+		Name: "trusted", Scope: model.WAFScopeGlobal, Enabled: true, CIDRs: "1.2.3.4/32",
+	}).Error; err != nil {
+		t.Fatalf("seed ip group: %v", err)
+	}
+
+	cases := []struct {
+		matchType  string
+		matchValue string
+	}{
+		{"geo", "CN"},
+		{"ip_group", "trusted"},
+	}
+	for _, c := range cases {
 		if err := svc.CreateRule(request.WAFRuleCreate{
-			Name: "rule-" + mt, Scope: model.WAFScopeGlobal,
-			MatchType: mt, MatchValue: "CN", MatchOp: "exact", Action: "deny",
+			Name: "rule-" + c.matchType, Scope: model.WAFScopeGlobal,
+			MatchType: c.matchType, MatchValue: c.matchValue, MatchOp: "exact", Action: "deny",
 		}); err != nil {
-			t.Errorf("matchType=%s 的规则应能创建，实际 %v", mt, err)
+			t.Errorf("matchType=%s 的规则应能创建，实际 %v", c.matchType, err)
 		}
 	}
 	var n int64

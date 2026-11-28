@@ -6,6 +6,23 @@
 local iputils = require("waf.iputils")
 local _M = {}
 
+-- 非法表达式告警去重：表达式解析/求值失败一律返回 false（不命中），
+-- 原本静默失效、运维无从察觉。这里在失败点打 WARN，但每个 worker 内
+-- 按「表达式原文」去重，避免每个请求刷屏；上限防止去重表无限增长。
+-- 告警只做可观测，不改变「不命中」的判定语义。
+local warned = {}
+local warned_n = 0
+local MAX_WARNED = 256
+local function warn_invalid(reason, expr)
+    local key = tostring(expr)
+    if warned[key] then return end
+    if warned_n >= MAX_WARNED then return end
+    warned[key] = true
+    warned_n = warned_n + 1
+    ngx.log(ngx.WARN, "[waf] invalid expr rule ignored (never matches): ",
+        reason, " expr=", key)
+end
+
 local function tokenize(s)
     local tokens = {}
     local i, n = 1, #s
@@ -191,15 +208,18 @@ end
 
 function _M.eval(expr, dims)
     if type(expr) ~= "string" or #expr == 0 or #expr > 1024 then
+        warn_invalid("empty or oversized expression", expr)
         return false
     end
     local tokens = tokenize(expr)
     if not tokens or #tokens == 0 then
+        warn_invalid("tokenize failed (illegal character or unclosed string)", expr)
         return false
     end
     local res, pos = parse_or(tokens, 1, dims)
     -- 全部 token 必须被消费
     if res == nil or (pos and pos <= #tokens) then
+        warn_invalid("parse failed or trailing tokens", expr)
         return false
     end
     return res == true

@@ -1,0 +1,452 @@
+package service
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/3panel-dev/3panel/agent/app/dto/request"
+	"github.com/3panel-dev/3panel/agent/app/model"
+	"github.com/3panel-dev/3panel/agent/constant"
+	"github.com/3panel-dev/3panel/agent/global"
+	"github.com/3panel-dev/3panel/agent/utils/encrypt"
+	wafutils "github.com/3panel-dev/3panel/agent/utils/waf"
+	"github.com/3panel-dev/3panel/agent/utils/webhook_sender"
+)
+
+// ==================== P2-3: CSV 公式注入 ====================
+
+func TestCSVCellFormulaInjection(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"=cmd", "=cmd", `"'=cmd"`},
+		{"+1", "+1", `"'+1"`},
+		{"@SUM", "@SUM(A1:A2)", `"'@SUM(A1:A2)"`},
+		{"-1", "-1", `"'-1"`},
+		{"tab prefix", "\t=1+1", "\"'\t=1+1\""},
+		{"CR prefix", "\r=1+1", "\"'\r=1+1\""},
+		{"normal value", "hello world", `"hello world"`},
+		{"empty", "", `""`},
+		{"contains quotes", `a"b`, `"a""b"`},
+		{"dangerous with quotes", `=HYPERLINK("x")`, `"'=HYPERLINK(""x"")"`},
+	}
+	for _, c := range cases {
+		if got := csvCell(c.in); got != c.want {
+			t.Errorf("%s: csvCell(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestExportLogsCSVNeutralizesFormulaJSONUnaffected(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.Create(&model.WAFLog{
+		WebsiteName: "a.com", IP: "1.1.1.1", Path: `=cmd|' /etc/passwd`,
+		UserAgent: "+1", Detail: "@SUM(1)", DispositionRemark: "-2",
+		Action: model.WAFActionDeny,
+	}).Error; err != nil {
+		t.Fatalf("seed log: %v", err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	// CSV：危险字段必须被前置单引号中和。
+	_, data, err := svc.ExportLogs(request.WAFLogSearch{Format: "csv"})
+	if err != nil {
+		t.Fatalf("export csv: %v", err)
+	}
+	csv := string(data)
+	for _, want := range []string{`"'=cmd|' /etc/passwd"`, `"'+1"`, `"'@SUM(1)"`, `"'-2"`} {
+		if !strings.Contains(csv, want) {
+			t.Errorf("CSV 缺少已中和的单元格 %q:\n%s", want, csv)
+		}
+	}
+	// 普通值不该被误加单引号。
+	if !strings.Contains(csv, `"a.com"`) || strings.Contains(csv, `"'a.com"`) {
+		t.Errorf("普通单元格不应被加单引号:\n%s", csv)
+	}
+
+	// JSON 分支保持原值，不受 csvCell 影响。
+	_, jdata, err := svc.ExportLogs(request.WAFLogSearch{Format: "json"})
+	if err != nil {
+		t.Fatalf("export json: %v", err)
+	}
+	var logs []model.WAFLog
+	if err := json.Unmarshal(jdata, &logs); err != nil {
+		t.Fatalf("json decode: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("json len = %d, want 1", len(logs))
+	}
+	if logs[0].Detail != "@SUM(1)" || logs[0].Path != `=cmd|' /etc/passwd` {
+		t.Errorf("JSON 分支必须保留原始值: %+v", logs[0])
+	}
+}
+
+// ==================== P2-5: IngestLogs 流式读取 + .collecting 清理 ====================
+
+// prepareIngestBuffer 在临时目录的 WAF 目录下写好待轮转的缓冲文件，返回其路径。
+func prepareIngestBuffer(t *testing.T, content string) string {
+	t.Helper()
+	confDir, err := wafHostConfDir()
+	if err != nil {
+		t.Fatalf("wafHostConfDir: %v", err)
+	}
+	wafDir := wafutils.HostWAFDir(confDir)
+	if err := os.MkdirAll(wafDir, 0o755); err != nil {
+		t.Fatalf("mkdir waf dir: %v", err)
+	}
+	logPath := filepath.Join(wafDir, "waf_events.log")
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write buffer: %v", err)
+	}
+	return logPath
+}
+
+func setupIngestTestGlobals(t *testing.T) {
+	t.Helper()
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}, &model.WAFIPListSetting{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	oldDataDir := global.Dir.DataDir
+	global.Dir.DataDir = t.TempDir()
+	t.Cleanup(func() { global.Dir.DataDir = oldDataDir })
+}
+
+func TestIngestLogsStreamsAndRemovesCollectingFile(t *testing.T) {
+	setupIngestTestGlobals(t)
+	lines := []string{
+		`{"websiteId":1,"websiteName":"a.com","ip":"1.1.1.1","attackType":"sqli","action":"deny","method":"GET","path":"/login"}`,
+		``,
+		`{not-json`,
+		`{"websiteId":2,"websiteName":"b.com","ip":"2.2.2.2","attackType":"xss","action":"deny","method":"POST","path":"/x"}`,
+	}
+	logPath := prepareIngestBuffer(t, strings.Join(lines, "\n")+"\n")
+
+	WAFService{}.IngestLogs()
+
+	var count int64
+	if err := global.DB.Model(&model.WAFLog{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("ingested logs = %d, want 2", count)
+	}
+	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
+		t.Fatalf(".collecting 必须被删除: %v", err)
+	}
+}
+
+func TestIngestLogsRemovesCollectingFileOnDBFailure(t *testing.T) {
+	setupIngestTestGlobals(t)
+	logPath := prepareIngestBuffer(t, `{"ip":"1.1.1.1","action":"deny","websiteName":"a.com"}`+"\n")
+	// 删掉日志表，强制 CreateInBatches 失败（旧实现在这里直接 return，留下 .collecting）。
+	if err := global.DB.Migrator().DropTable(&model.WAFLog{}); err != nil {
+		t.Fatalf("drop logs table: %v", err)
+	}
+
+	WAFService{}.IngestLogs()
+
+	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
+		t.Fatalf("DB 写失败时 .collecting 也必须被删除: %v", err)
+	}
+}
+
+func TestIngestLogsBoundsOversizeFile(t *testing.T) {
+	setupIngestTestGlobals(t)
+	// 调低上限构造「大文件」，不必真写几十 MB。
+	oldSize, oldEntries := wafIngestMaxFileSize, wafIngestMaxEntries
+	wafIngestMaxFileSize, wafIngestMaxEntries = 256, 3
+	t.Cleanup(func() { wafIngestMaxFileSize, wafIngestMaxEntries = oldSize, oldEntries })
+
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		b.WriteString(`{"websiteId":1,"ip":"1.1.1.1","action":"deny","websiteName":"a.com"}`)
+		b.WriteByte('\n')
+	}
+	logPath := prepareIngestBuffer(t, b.String())
+
+	WAFService{}.IngestLogs()
+
+	var count int64
+	global.DB.Model(&model.WAFLog{}).Count(&count)
+	if count > int64(wafIngestMaxEntries) {
+		t.Fatalf("入库 %d 条，超过上限 %d（未做 OOM 保护）", count, wafIngestMaxEntries)
+	}
+	if count == 0 {
+		t.Fatal("超限时应安全入库部分批次，而不是全部丢弃")
+	}
+	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
+		t.Fatalf("超限时 .collecting 也必须被删除: %v", err)
+	}
+}
+
+func TestIngestLogsRejectsOverlongLine(t *testing.T) {
+	setupIngestTestGlobals(t)
+	oldLine := wafIngestMaxLineSize
+	wafIngestMaxLineSize = 64
+	t.Cleanup(func() { wafIngestMaxLineSize = oldLine })
+
+	// 单行远超 scanner.Buffer 上限：bufio.Scanner 返回 ErrTooLong，不能 panic 或 OOM。
+	longLine := `{"detail":"` + strings.Repeat("A", 4096) + `"}` + "\n"
+	logPath := prepareIngestBuffer(t, longLine)
+
+	WAFService{}.IngestLogs()
+
+	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
+		t.Fatalf("单行超长时 .collecting 也必须被删除: %v", err)
+	}
+}
+
+// ==================== P2-7: wafHostConfDir 尊重 WEBSITE_DIR ====================
+
+func TestWAFHostConfDirRespectsWebsiteDir(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}); err != nil {
+		t.Fatal(err)
+	}
+	oldDataDir := global.Dir.DataDir
+	global.Dir.DataDir = "/opt/1panel/data"
+	t.Cleanup(func() { global.Dir.DataDir = oldDataDir })
+
+	if err := global.DB.Create(&model.Setting{Key: "WEBSITE_DIR", Value: "/data/wwwroot"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	got, err := wafHostConfDir()
+	if err != nil || got != "/data/wwwroot" {
+		t.Fatalf("wafHostConfDir 应尊重 WEBSITE_DIR, got %q err %v", got, err)
+	}
+}
+
+func TestWAFHostConfDirFallsBackToDataDir(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}); err != nil {
+		t.Fatal(err)
+	}
+	oldDataDir := global.Dir.DataDir
+	global.Dir.DataDir = "/opt/1panel/data"
+	t.Cleanup(func() { global.Dir.DataDir = oldDataDir })
+
+	got, err := wafHostConfDir()
+	if err != nil || got != "/opt/1panel/data/www" {
+		t.Fatalf("无 WEBSITE_DIR 时应回退 DataDir/www, got %q err %v", got, err)
+	}
+}
+
+// ==================== P2-12: Webhook 加签密钥加密入库 ====================
+
+func setTestEncryptKey(t *testing.T) {
+	t.Helper()
+	old := global.CONF.Base.EncryptKey
+	global.CONF.Base.EncryptKey = "test-encrypt-key-1234567890abcdef"
+	t.Cleanup(func() { global.CONF.Base.EncryptKey = old })
+}
+
+func TestWebhookSecretEncryptedAtRest(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}); err != nil {
+		t.Fatal(err)
+	}
+	setTestEncryptKey(t)
+
+	const secret = "SEC0123456789abcdef-not-valid-base64"
+	svc := WAFService{}
+	if err := svc.UpdateWebhookSetting(request.WAFWebhookUpdate{
+		Enable:   true,
+		Method:   constant.DingTalk,
+		URL:      "https://oapi.dingtalk.com/robot/send?access_token=x",
+		AuthType: webhook_sender.AuthSign,
+		Secret:   secret,
+	}); err != nil {
+		t.Fatalf("UpdateWebhookSetting: %v", err)
+	}
+
+	// 落库值必须是密文，不能是明文。
+	var stored model.Setting
+	if err := global.DB.Where("key = ?", "WAFWebhookSecret").First(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Value == "" || stored.Value == secret {
+		t.Fatalf("密钥不应明文入库: %q", stored.Value)
+	}
+	plain, err := encrypt.StringDecrypt(stored.Value)
+	if err != nil || plain != secret {
+		t.Fatalf("解密往返失败: plain=%q err=%v", plain, err)
+	}
+
+	// 读取侧（wafWebhookOptions / webhookOptionsFromRequest）应拿到明文。
+	opts, _ := wafWebhookOptions()
+	if opts.Secret != secret {
+		t.Errorf("wafWebhookOptions Secret = %q, want %q", opts.Secret, secret)
+	}
+	gotOpts, err := webhookOptionsFromRequest(constant.DingTalk, "https://example.com/hook", webhook_sender.AuthSign, "", "")
+	if err != nil || gotOpts.Secret != secret {
+		t.Errorf("webhookOptionsFromRequest Secret = %q err = %v", gotOpts.Secret, err)
+	}
+
+	// GetWebhookSetting 仍只回 secretSet，不下发明文。
+	res, err := svc.GetWebhookSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["secretSet"] != true {
+		t.Errorf("secretSet 应为 true")
+	}
+	if _, leaked := res["secret"]; leaked {
+		t.Error("GetWebhookSetting 不应下发 secret 明文字段")
+	}
+}
+
+func TestWebhookSecretPlaintextHistoryCompatible(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}); err != nil {
+		t.Fatal(err)
+	}
+	setTestEncryptKey(t)
+
+	// 模拟升级前明文存储的值：含 '-'，不是合法 base64，解密必然失败。
+	const legacy = "SEClegacy-plaintext-secret-xyz"
+	if err := global.DB.Create(&model.Setting{Key: "WAFWebhookSecret", Value: legacy}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if got := webhookSecretFromSetting(); got != legacy {
+		t.Fatalf("历史明文值应回退按明文使用, got %q", got)
+	}
+	opts, _ := wafWebhookOptions()
+	if opts.Secret != legacy {
+		t.Errorf("wafWebhookOptions 应兼容明文, got %q", opts.Secret)
+	}
+	gotOpts, err := webhookOptionsFromRequest(constant.DingTalk, "https://example.com/hook", webhook_sender.AuthSign, "", "")
+	if err != nil || gotOpts.Secret != legacy {
+		t.Errorf("webhookOptionsFromRequest 应兼容明文, Secret=%q err=%v", gotOpts.Secret, err)
+	}
+}
+
+// ==================== P3-11: 误报不降级为整 IP 放行 ====================
+
+func TestMarkFalsePositiveDoesNotAllowWholeIPOnUnquotablePath(t *testing.T) {
+	setupWAFTestDB(t)
+	// path 同时含单双引号 → quoteWAFExprValue 返回 false。
+	log := model.WAFLog{
+		WebsiteID: 1, IP: "6.6.6.6",
+		Path:       `/p?a="x" and b='y'`,
+		AttackType: "sqli", Action: model.WAFActionDeny,
+	}
+	if err := global.DB.Create(&log).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	err := svc.MarkFalsePositive(request.WAFFalsePositiveOp{LogID: log.ID})
+	if err == nil {
+		t.Fatal("path 同时含单双引号时应返回明确错误，而不是静默建整 IP 放行")
+	}
+
+	// 绝不能生成任何 allow 规则（尤其不能有 matchType=ip 的整 IP 放行）。
+	var count int64
+	global.DB.Model(&model.WAFRule{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("不应生成任何规则，实际 %d 条", count)
+	}
+	// 日志也不该被标注为已处理，避免管理员误以为已加白。
+	var got model.WAFLog
+	global.DB.First(&got, log.ID)
+	if got.FalsePositive {
+		t.Fatal("操作失败时不应把日志标注为已处理")
+	}
+}
+
+// ==================== P2-10: 订阅开关同步失败不吞错 ====================
+
+func TestUpdateIPListSettingReturnsSyncError(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.WAFIPListSetting{}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("sync failed")
+	svc := WAFService{syncRulesFn: func() error { return wantErr }}
+
+	err := svc.UpdateIPListSetting(model.WAFIPListSetting{Enabled: true, AutoUpdate: true})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("UpdateIPListSetting error = %v, want %v", err, wantErr)
+	}
+}
+
+// ==================== P2-9c: 非法 matchValue 永不命中 ====================
+
+func TestValidateRuleMatchValueRejectsInvalid(t *testing.T) {
+	setupWAFTestDB(t)
+	cases := []struct{ mt, mv string }{
+		{"ip", "not-an-ip"},
+		{"ip", "999.999.999.999"},
+		{"ip", "1.2.3.4/33"},
+		{"cidr", "1.2.3.4/24"}, // 主机位非零
+		{"cidr", "garbage"},
+		{"ip_group", "bad name!"},     // 非法组名
+		{"ip_group", "missing-group"}, // 合法格式但组不存在
+		{"geo", "CHINA"},
+		{"geo", "1"},
+		{"geo", ""},
+		{"expr", ""},
+		{`expr`, `ip in "1.2.3.4" ; drop`},  // 非法字符 ;
+		{"expr", `(ip in "1.2.3.4"`},        // 括号不平衡
+		{"expr", `ip in "1.2.3.4`},          // 引号不平衡
+		{"expr", strings.Repeat("a", 1025)}, // 超长
+	}
+	for _, c := range cases {
+		if err := validateRuleMatchValue(c.mt, c.mv); err == nil {
+			t.Errorf("validateRuleMatchValue(%q, %q) 应被拒绝", c.mt, c.mv)
+		}
+	}
+
+	// service 层真的拦住了（CreateRule / UpdateRule 都调用它）。
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	if err := svc.CreateRule(request.WAFRuleCreate{Name: "x", Scope: model.WAFScopeGlobal, MatchType: "ip", MatchValue: "not-an-ip", Action: "deny"}); err == nil {
+		t.Error("CreateRule 非法 ip 应失败")
+	}
+	if err := svc.UpdateRule(request.WAFRuleUpdate{ID: 1, Name: "x", MatchType: "cidr", MatchValue: "bad", Action: "deny"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Errorf("UpdateRule 非法 cidr 应返回明确校验错误, got %v", err)
+	}
+}
+
+func TestValidateRuleMatchValueAcceptsValid(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.Create(&model.WAFIPGroup{
+		Name: "office", Scope: model.WAFScopeGlobal, Enabled: true, CIDRs: "1.2.3.4/32",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ mt, mv string }{
+		{"ip", "1.2.3.4"},
+		{"ip", "2001:db8::1"},
+		{"ip", "::ffff:1.2.3.4"}, // IPv4-mapped
+		{"cidr", "10.0.0.0/8"},
+		{"cidr", "2001:db8::/32"},
+		{"cidr", "1.2.3.4"}, // 裸 IP 也接受
+		{"ip_group", "office"},
+		{"geo", "CN"},
+		{"geo", "CN,US,JP"},
+		{"geo", "cn"}, // 数据面会 ToUpper
+		{"expr", `ip in "6.6.6.6" and path eq "/checkout"`},         // 误报生成的表达式
+		{"expr", `method in ["POST","PUT"] and ua contains "curl"`}, // 列表 + 括号
+		{"path", "/admin"},
+		{"ua", "curl"},
+	}
+	for _, c := range cases {
+		if err := validateRuleMatchValue(c.mt, c.mv); err != nil {
+			t.Errorf("validateRuleMatchValue(%q, %q) 应通过: %v", c.mt, c.mv, err)
+		}
+	}
+
+	// 合法规则（含 IPv6）仍能经 service 层创建。
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	if err := svc.CreateRule(request.WAFRuleCreate{Name: "ok", Scope: model.WAFScopeGlobal, MatchType: "ip", MatchValue: "2001:db8::1", Action: "deny"}); err != nil {
+		t.Errorf("合法 IPv6 规则应能创建: %v", err)
+	}
+}

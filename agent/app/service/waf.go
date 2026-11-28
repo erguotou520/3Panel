@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path"
@@ -21,6 +23,7 @@ import (
 	"github.com/3panel-dev/3panel/agent/app/repo"
 	"github.com/3panel-dev/3panel/agent/constant"
 	"github.com/3panel-dev/3panel/agent/global"
+	"github.com/3panel-dev/3panel/agent/utils/encrypt"
 	"github.com/3panel-dev/3panel/agent/utils/files"
 	"github.com/3panel-dev/3panel/agent/utils/geo"
 	"github.com/3panel-dev/3panel/agent/utils/nginx"
@@ -80,7 +83,11 @@ func wafHostConfDir() (string, error) {
 	if global.Dir.DataDir == "" {
 		return "", fmt.Errorf("3panel data directory is empty")
 	}
-	return path.Join(global.Dir.DataDir, "www"), nil
+	// 复用站点根目录解析，尊重用户配置的 WEBSITE_DIR。
+	// 旧实现硬编码 DataDir/www：改过网站目录的部署里，Lua/rules.json 会被
+	// 写到一个 OpenResty 根本没挂载的位置，WAF 静默失效且日志无线索。
+	// GetWebSiteRootDir 读不到配置时自身回退到 DataDir/www，签名保持 (string, error)。
+	return GetWebSiteRootDir(), nil
 }
 
 // ==================== 站点开关 ====================
@@ -505,6 +512,139 @@ func validateIPGroupName(name string) error {
 	return nil
 }
 
+// validateRuleMatchValue 按 matchType 校验规则的 matchValue。
+//
+// 数据面对非法值不会报错，而是静默判定为「不命中」—— 用户保存时看到成功，
+// 规则却永远不生效。这类静默失效在安全配置里比直接报错危险得多，因此在
+// service 层（对所有调用方生效，不依赖 DTO tag）按类型做基础校验。
+func validateRuleMatchValue(matchType, matchValue string) error {
+	switch matchType {
+	case "ip", "cidr":
+		// 复用既有解析：接受裸 IP（含 IPv6 / IPv4-mapped）与 CIDR。
+		// 只借它判断合法性，不拿归一化结果改写 matchValue —— 落库/导出格式保持原样。
+		if _, err := parseCIDROrIP(matchValue); err != nil {
+			return fmt.Errorf("invalid %s match value %q: %w", matchType, matchValue, err)
+		}
+	case "ip_group":
+		if err := validateIPGroupName(matchValue); err != nil {
+			return err
+		}
+		// 引用不存在的组：数据面在 rules.json 里查不到键只能放行，规则等于没配。
+		var count int64
+		if err := global.DB.Model(&model.WAFIPGroup{}).Where("name = ?", matchValue).Count(&count).Error; err != nil {
+			return fmt.Errorf("check ip group %q: %w", matchValue, err)
+		}
+		if count == 0 {
+			return fmt.Errorf("ip group %q does not exist", matchValue)
+		}
+	case "expr":
+		return validateWAFExpr(matchValue)
+	case "geo":
+		return validateGeoCodes(matchValue)
+	}
+	// path / ua / referer / header / cookie / method 是自由文本，由 MatchOp 解释，不做格式校验。
+	return nil
+}
+
+// wafExprMaxLen 与数据面 expr.lua 的 _M.eval 长度上限保持一致。
+const wafExprMaxLen = 1024
+
+// validateWAFExpr 做 expr 的基础校验：长度、字符、括号/引号平衡。
+//
+// 字符集刻意对齐数据面 expr.lua 的 tokenize()：Lua 对集合外的字符会直接
+// tokenize 返回 nil → 规则静默永不命中（注释里明确写了这点）。提前在保存时
+// 拒掉，避免「保存成功但永远不生效」。这里只做基础校验，不解释表达式语义，
+// 也不引入新依赖。
+func validateWAFExpr(expr string) error {
+	if expr == "" {
+		return fmt.Errorf("expr match value is empty")
+	}
+	if len(expr) > wafExprMaxLen {
+		return fmt.Errorf("expr match value too long (%d > %d)", len(expr), wafExprMaxLen)
+	}
+	parenDepth, bracketDepth := 0, 0
+	for i := 0; i < len(expr); {
+		c := expr[i]
+		switch c {
+		case '"', '\'':
+			// 引号内任意字符都合法（与 Lua 的字符串 token 一致），但必须配对闭合。
+			quote := c
+			j := i + 1
+			for j < len(expr) && expr[j] != quote {
+				j++
+			}
+			if j >= len(expr) {
+				return fmt.Errorf("expr has unbalanced quote at byte %d", i)
+			}
+			i = j + 1
+		case '(':
+			parenDepth++
+			i++
+		case ')':
+			parenDepth--
+			if parenDepth < 0 {
+				return fmt.Errorf("expr has unmatched ')'")
+			}
+			i++
+		case '[':
+			bracketDepth++
+			i++
+		case ']':
+			bracketDepth--
+			if bracketDepth < 0 {
+				return fmt.Errorf("expr has unmatched ']'")
+			}
+			i++
+		case ' ', '\t', ',':
+			i++
+		default:
+			// 引号外只接受 word 字符（字母/数字/下划线/点），与 Lua 的 [%w_.] 对齐。
+			if isWAFExprWordByte(c) {
+				i++
+				continue
+			}
+			return fmt.Errorf("expr contains invalid character %q at byte %d", c, i)
+		}
+	}
+	if parenDepth != 0 {
+		return fmt.Errorf("expr has unbalanced parentheses")
+	}
+	if bracketDepth != 0 {
+		return fmt.Errorf("expr has unbalanced brackets")
+	}
+	return nil
+}
+
+func isWAFExprWordByte(c byte) bool {
+	return c == '_' || c == '.' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// validateGeoCodes 校验国家码：逗号分隔的 2 位字母（ISO 3166-1 alpha-2）。
+// 与数据面 collectGeoCodes 对齐：那里会把长度非 2 的条目静默丢弃 → 永不命中。
+func validateGeoCodes(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return fmt.Errorf("geo match value is empty")
+	}
+	parts := strings.Split(v, ",")
+	valid := 0
+	for _, p := range parts {
+		code := strings.TrimSpace(p)
+		if len(code) != 2 || !isASCIILetter(code[0]) || !isASCIILetter(code[1]) {
+			return fmt.Errorf("invalid geo country code %q: expected 2-letter codes separated by comma (e.g. CN,US)", p)
+		}
+		valid++
+	}
+	if valid == 0 {
+		return fmt.Errorf("geo match value has no valid country code")
+	}
+	return nil
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 // parseIPGroupCIDRs 把用户粘贴的文本解析成去重后的 CIDR 列表。
 //
 // 同时接受换行与逗号分隔 —— 用户从防火墙/云厂商控制台复制出来的
@@ -648,6 +788,9 @@ func (w WAFService) CreateRule(req request.WAFRuleCreate) error {
 }
 
 func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
+	if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
+		return err
+	}
 	if req.Scope == model.WAFScopeSite && req.WebsiteID == 0 {
 		return fmt.Errorf("site rule requires websiteId")
 	}
@@ -676,6 +819,9 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 }
 
 func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
+	if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
+		return err
+	}
 	var rule model.WAFRule
 	if err := global.DB.First(&rule, req.ID).Error; err != nil {
 		return err
@@ -910,6 +1056,22 @@ func settingValue(key, fallback string) string {
 	return fallback
 }
 
+// webhookSecretFromSetting 读取加签密钥：新写入的是密文，但必须兼容历史明文。
+//
+// 解密失败（或 StringDecrypt 因 recover 返回空串）时按明文回退 —— 升级上来的
+// 机器上旧值是明文存的，用户没重新粘贴过密钥，直接当密文解会让旧配置突然失效。
+func webhookSecretFromSetting() string {
+	stored := settingValue("WAFWebhookSecret", "")
+	if stored == "" {
+		return ""
+	}
+	plain, err := encrypt.StringDecrypt(stored)
+	if err != nil || plain == "" {
+		return stored
+	}
+	return plain
+}
+
 func (w WAFService) GetWebhookSetting() (map[string]interface{}, error) {
 	secret := settingValue("WAFWebhookSecret", "")
 	enabled := settingValue("WAFWebhookEnable", "false")
@@ -964,7 +1126,7 @@ func webhookOptionsFromRequest(method, url, authType, keyword, secret string) (w
 		return webhook_sender.Options{}, err
 	}
 	if normalized == webhook_sender.AuthSign && secret == "" {
-		secret = settingValue("WAFWebhookSecret", "")
+		secret = webhookSecretFromSetting()
 		if secret == "" {
 			return webhook_sender.Options{}, fmt.Errorf("认证方式为加签时必须填写加签密钥")
 		}
@@ -1013,7 +1175,12 @@ func (w WAFService) UpdateWebhookSetting(req request.WAFWebhookUpdate) error {
 		"WAFWebhookKeyword":  opts.Keyword,
 	}
 	if req.Secret != "" {
-		values["WAFWebhookSecret"] = strings.TrimSpace(req.Secret)
+		// 加签密钥是凭据，不能明文落库（拿到就能伪造消息）。写入前加密。
+		enc, err := encrypt.StringEncrypt(strings.TrimSpace(req.Secret))
+		if err != nil {
+			return err
+		}
+		values["WAFWebhookSecret"] = enc
 	}
 	for key, value := range values {
 		var item model.Setting
@@ -1105,6 +1272,22 @@ func wafLogOrder(req request.WAFLogSearch) string {
 	return col + " " + dir + ", id " + dir
 }
 
+// csvCell 对单个 CSV 单元格做公式注入防护 + 引号转义。
+//
+// l.Path / l.UserAgent / l.Detail / DispositionRemark 来自请求，攻击者可控，
+// 可以写成 =HYPERLINK(...) 之类。Excel / Sheets 打开 CSV 时会把以 = + - @ 或
+// tab / CR 开头的单元格当公式执行。前置一个单引号 ' 让表格软件把它当文本
+// （单引号在表格里不可见），再做引号转义与包裹。只用于 CSV 分支，JSON 分支不变。
+func csvCell(s string) string {
+	if s != "" {
+		first := s[0]
+		if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+			s = "'" + s
+		}
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
 // ExportLogs 导出日志（json/csv）
 func (w WAFService) ExportLogs(req request.WAFLogSearch) (string, []byte, error) {
 	req.Page, req.PageSize = 1, 10000
@@ -1121,7 +1304,7 @@ func (w WAFService) ExportLogs(req request.WAFLogSearch) (string, []byte, error)
 				if i > 0 {
 					sb.WriteString(",")
 				}
-				sb.WriteString(`"` + strings.ReplaceAll(c, `"`, `""`) + `"`)
+				sb.WriteString(csvCell(c))
 			}
 			sb.WriteString("\n")
 		}
@@ -1169,11 +1352,21 @@ func (w WAFService) MarkFalsePositive(req request.WAFFalsePositiveOp) error {
 	quotedIP, ipOK := quoteWAFExprValue(log.IP)
 	quotedPath, pathOK := quoteWAFExprValue(log.Path)
 	if log.IP != "" && log.Path != "" && ipOK && pathOK {
+		// 最理想也最保守：精确到「该 IP 对该 path」的 expr 规则。
 		matchType = "expr"
 		matchValue = "ip in " + quotedIP + " and path eq " + quotedPath
-	} else if log.IP != "" {
+	} else if log.Path != "" && !pathOK {
+		// path 同时含单双引号，拼不进任何一边的引号，也就无法表达「仅该 path」。
+		// 旧实现在这里降级成 matchType="ip" 的 allow —— 等于把该 IP 的所有请求
+		// 放行最长 30 天，而管理员以为只放行了这一条误报。返回明确错误，交管理员
+		// 手工建规则，绝不静默放宽到整 IP。
+		return fmt.Errorf("false positive log %d path contains both single and double quotes; cannot build a path-scoped allow rule, please create the rule manually", log.ID)
+	} else if log.IP != "" && !ipOK {
+		return fmt.Errorf("false positive log %d IP contains both single and double quotes; cannot build a scoped allow rule, please create the rule manually", log.ID)
+	} else if log.IP != "" && log.Path == "" {
+		// 日志确实没有 path，只剩 IP 一个信号：按 IP 放行是唯一可用且可见的选择。
 		matchType, matchValue = "ip", log.IP
-	} else if log.Path != "" {
+	} else if log.Path != "" && log.IP == "" {
 		matchType, matchValue = "path", log.Path
 	}
 	if matchValue == "" {
@@ -1273,6 +1466,19 @@ func (w WAFService) CleanExpiredLogs() {
 	}
 }
 
+// WAF 日志缓冲读取上限。数据面每分钟轮转一次，正常文件远小于这些值。
+// 旧实现 afero.ReadFile + strings.Split 会把整个文件读进内存再拆行，
+// 峰值内存是文件大小的 2-4 倍；轮转一旦卡住就可能把 agent 进程撑爆。
+// 声明为 var 便于单测把上限调低来构造「大文件」而不必真写几十 MB。
+var (
+	// 参考 files.MaxReadFileSize 的 io.LimitReader 写法，但按 WAF 场景取更小的上限。
+	wafIngestMaxFileSize = int64(64 * 1024 * 1024)
+	// 单行 JSON 上限：超过即判为异常，bufio.Scanner 返回 ErrTooLong 而非无限扩张缓冲区。
+	wafIngestMaxLineSize = 1024 * 1024
+	// 单轮最多入库条数，防止数据面异常刷事件把 DB 与内存写爆。
+	wafIngestMaxEntries = 200000
+)
+
 // IngestLogs 从数据面缓冲文件批量入库并轮转
 func (w WAFService) IngestLogs() {
 	fileOp := files.NewFileOp()
@@ -1287,17 +1493,43 @@ func (w WAFService) IngestLogs() {
 	// 先改名再读取，避免读取与清空之间新写入的事件丢失
 	tmpPath := logPath + ".collecting"
 	if err := os.Rename(logPath, tmpPath); err != nil {
-		global.LOG.Errorf("[waf] rotate log buffer failed: %v", err)
+		if global.LOG != nil {
+			global.LOG.Errorf("[waf] rotate log buffer failed: %v", err)
+		}
 		return
 	}
-	content, err := fileOp.GetContent(tmpPath)
-	if err != nil || len(content) == 0 {
-		_ = os.Remove(tmpPath)
+	// 覆盖所有返回路径：DB 写失败、解析超限、文件打不开……都不能把
+	// .collecting 留在原地 —— 下一轮 rename 会直接覆盖它，等于把整批事件悄悄丢掉。
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		if global.LOG != nil {
+			global.LOG.Errorf("[waf] open log buffer failed: %v", err)
+		}
 		return
 	}
+	defer f.Close()
+
+	// 文件大小上限：先探测给出告警，读取量再用 LimitReader 钳死（参考 file.go 的写法）。
+	if st, statErr := f.Stat(); statErr == nil && st.Size() > wafIngestMaxFileSize {
+		if global.LOG != nil {
+			global.LOG.Warnf("[waf] ingest buffer %s is %d bytes, exceeds cap %d; truncating this round", tmpPath, st.Size(), wafIngestMaxFileSize)
+		}
+	}
+
+	// 流式按行扫描：LimitReader 钳住本轮总字节数，scanner.Buffer 钳住单行长度，
+	// 两者一起把峰值内存限制在常量上限内，不再整文件 ReadFile + strings.Split。
+	scanner := bufio.NewScanner(io.LimitReader(f, wafIngestMaxFileSize))
+	scanner.Buffer(make([]byte, 64*1024), wafIngestMaxLineSize)
 	var logs []model.WAFLog
-	for _, line := range strings.Split(string(content), "\n") {
-		line = strings.TrimSpace(line)
+	hitEntryCap := false
+	for scanner.Scan() {
+		if len(logs) >= wafIngestMaxEntries {
+			hitEntryCap = true // 确实还有未消费的行被截断，才值得告警
+			break
+		}
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
@@ -1326,6 +1558,19 @@ func (w WAFService) IngestLogs() {
 		}
 		logs = append(logs, log)
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		// 单行超长（bufio.ErrTooLong）或底层读错误：记 WARN，已解析的部分照常入库。
+		if global.LOG != nil {
+			global.LOG.Warnf("[waf] ingest buffer scan stopped (%v); ingested %d logs from a truncated batch", scanErr, len(logs))
+		}
+	} else if hitEntryCap {
+		if global.LOG != nil {
+			global.LOG.Warnf("[waf] ingest buffer hit max entries %d; remaining lines are dropped", wafIngestMaxEntries)
+		}
+	}
+
+	enrichWAFWebsiteNames(logs)
+
 	if reader, geoErr := geo.NewGeo(); geoErr == nil {
 		enrichWAFAreas(logs, func(ip string) (string, error) {
 			return geo.GetIPLocation(reader, ip, "zh")
@@ -1334,14 +1579,66 @@ func (w WAFService) IngestLogs() {
 	}
 	if len(logs) > 0 {
 		if err := global.DB.CreateInBatches(logs, 100).Error; err != nil {
-			global.LOG.Errorf("[waf] ingest logs failed: %v", err)
-			return
+			if global.LOG != nil {
+				global.LOG.Errorf("[waf] ingest logs failed: %v", err)
+			}
+			return // defer 删除 tmpPath
 		}
 		w.pushWebhooks(logs)
 		w.pushReports(logs)
 	}
-	// 处理完删除轮转文件
-	_ = os.Remove(tmpPath)
+}
+
+// enrichWAFWebsiteNames 按 websiteId 批量回查站点主域名，填充数据面未写入的 WebsiteName。
+//
+// 数据面 access.lua 的 log_event 只带 websiteId、不写 websiteName（Lua 侧无法在不改
+// nginx 模板的前提下注入），于是 webhook 文本 "site: %s"、误报上报的 wafSiteHash、
+// CSV 导出的 website 列与站点排行一直拿到空值。这里以 agent 侧 DB 为准按 id 反查：
+// 收集本批次出现的 websiteId 去重后一次 IN 查询取回，避免逐条查库（N+1）。
+//
+// 站点名取 PrimaryDomain（primary_domain 列）：前端用它拼 http://<name><path>，
+// 网站相关审计注解回查站名也用该列；Alias 是别名，不适合做 host / 上报标识。
+// 日志自带非空 websiteName 时优先保留不覆盖；查询失败或站点已删除时保持空值、
+// 仅记 DEBUG/WARN，绝不阻断后续 CreateInBatches 入库。
+func enrichWAFWebsiteNames(logs []model.WAFLog) {
+	ids := make([]uint, 0)
+	seen := make(map[uint]bool)
+	for i := range logs {
+		id := logs[i].WebsiteID
+		if id == 0 || logs[i].WebsiteName != "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var websites []model.Website
+	if err := global.DB.Select("id", "primary_domain").Where("id IN ?", ids).Find(&websites).Error; err != nil {
+		if global.LOG != nil {
+			global.LOG.Warnf("[waf] resolve website names for ingested logs failed: %v", err)
+		}
+		return
+	}
+	names := make(map[uint]string, len(websites))
+	for _, site := range websites {
+		names[site.ID] = site.PrimaryDomain
+	}
+	missing := 0
+	for i := range logs {
+		if logs[i].WebsiteName != "" {
+			continue
+		}
+		if name, ok := names[logs[i].WebsiteID]; ok {
+			logs[i].WebsiteName = name
+		} else if logs[i].WebsiteID != 0 {
+			missing++
+		}
+	}
+	if missing > 0 && global.LOG != nil {
+		global.LOG.Debugf("[waf] %d ingested logs reference website ids with no matching website; websiteName left empty", missing)
+	}
 }
 
 func enrichWAFAreas(logs []model.WAFLog, lookup func(string) (string, error)) {
@@ -1375,7 +1672,7 @@ func wafWebhookOptions() (webhook_sender.Options, bool) {
 		URL:      settingValue("WAFWebhookURL", ""),
 		AuthType: settingValue("WAFWebhookAuthType", webhook_sender.AuthNone),
 		Keyword:  settingValue("WAFWebhookKeyword", ""),
-		Secret:   settingValue("WAFWebhookSecret", ""),
+		Secret:   webhookSecretFromSetting(),
 	}
 	if opts.Method == "" {
 		opts.Method = constant.Custom

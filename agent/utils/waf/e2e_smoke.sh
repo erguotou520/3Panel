@@ -65,11 +65,15 @@ http {
   access_log off;
   server {
     listen 80;
+    # 回归用例含 >1MB body 与大 multipart：放开 nginx 默认 1m 上限，并显式固定
+    # client_body_buffer_size，让「>16KB 落临时文件」的语义稳定可复现。
+    client_max_body_size 50m;
+    client_body_buffer_size 16k;
     set \$waf_site_id 1;
     set \$waf_rules_path $WAF_DIR/rules.json;
     set \$waf_log_path /logs/waf_events.log;
     access_by_lua_file $WAF_DIR/entry.lua;
-    location / { default_type text/plain; content_by_lua_block { ngx.say("ok") } }
+    location / { default_type text/plain; content_by_lua_block { ngx.req.read_body(); ngx.say("ok") } }
   }
   server {
     listen 81;
@@ -148,6 +152,62 @@ check "double-encode-lfi"  403 "$(req "http://127.0.0.1:18080/%252e%252e%252fetc
 check "body-sqli-403"      403 "$(curl -s -o /dev/null -w "%{http_code}" -X POST -d "name=1' OR '1'='1" http://127.0.0.1:18080/submit)"
 check "fp-natural-lang"    200 "$(req "http://127.0.0.1:18080/search?q=select%20your%20seats%20from%20the%20map")"
 check "fp-js-doc"          200 "$(req "http://127.0.0.1:18080/read?p=learn%20javascript:%20basics")"
+
+# ---------------------------------------------------------------------------
+# P0/P1 回归矩阵（2026-11-12 补，见 docs/WAF-FEATURES.md §0）。
+# 沿用上面的 check / req 与容器 rules.json（无白名单、检测开启、cc limit=1000）。
+# 大 body 依赖上面 nginx.conf 里放开的 client_max_body_size / client_body_buffer_size，
+# 否则 >1MB 请求会被 nginx 直接 413，测不到 WAF 行为。新增用例全部复用既有辅助
+# 函数与 18080 端口，不新建容器，生成的文件随 $ROOT 一起被 cleanup 删除。
+# ---------------------------------------------------------------------------
+U=http://127.0.0.1:18080
+python3 - "$ROOT" <<'PY'
+import os, sys
+d = sys.argv[1]
+def w(name, s):
+    open(os.path.join(d, name), "w").write(s)
+w("xss.txt", "q=<script>alert(1)</script>")
+w("sqli.txt", "id=1' OR '1'='1")
+pad64k = "A" * 65536
+pad2m = "A" * 2000000
+w("body64k", "q=<script>alert(1)</script>&pad=" + pad64k)
+w("body2m", "q=<script>alert(1)</script>&pad=" + pad2m)
+w("sqli64k", "id=1' OR '1'='1&pad=" + pad64k)
+w("upload.bin", "A" * 65536)
+PY
+
+# P0-1：正常 .php URL 不应被误判为危险上传（修复前会 403）
+check "reg-php-index"       200 "$(req "$U/index.php")"
+check "reg-php-wp-login"    200 "$(req "$U/wp-login.php")"
+check "reg-php-query-next"  200 "$(req "$U/?next=/index.php")"
+
+# P0-2：POST body 各传输形态必须被检测（chunked / 落临时文件 / >1MB / CT 变体）
+check "reg-chunked-xss"     403 "$(req -X POST -H 'Transfer-Encoding: chunked' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$ROOT/xss.txt" "$U/")"
+check "reg-chunked-sqli"    403 "$(req -X POST -H 'Transfer-Encoding: chunked' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$ROOT/sqli.txt" "$U/")"
+check "reg-body-64k-xss"    403 "$(req -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$ROOT/body64k" "$U/")"
+check "reg-body-64k-sqli"   403 "$(req -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$ROOT/sqli64k" "$U/")"
+check "reg-body-2m-xss"     403 "$(req -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @"$ROOT/body2m" "$U/")"
+check "reg-ct-case"         403 "$(req -X POST -H 'Content-Type: Application/X-WWW-Form-Urlencoded' --data-binary @"$ROOT/xss.txt" "$U/")"
+check "reg-ct-text-plain"   403 "$(req -X POST -H 'Content-Type: text/plain' --data-binary @"$ROOT/xss.txt" "$U/")"
+check "reg-ct-xml-xxe"      403 "$(req -X POST -H 'Content-Type: application/xml' --data-binary '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>' "$U/")"
+
+# P1-1：JSON \uXXXX unicode 转义还原后才成型的 payload
+check "reg-json-unicode"    403 "$(req -X POST -H 'Content-Type: application/json' --data-binary '{"q":"\u003cscript\u003ealert(1)\u003c/script\u003e"}' "$U/")"
+
+# P1-2：第 101 个请求头里的 payload 仍要检出（get_headers 不截断）
+H=(); for i in $(seq 1 100); do H+=(-H "X-Pad-$i: 1"); done; H+=(-H 'X-Custom: <script>alert(1)</script>')
+check "reg-101st-header"    403 "$(req "${H[@]}" "$U/")"
+
+# P0-2：大 multipart 上传（filename=shell.php 且 body 超过 client_body_buffer_size）。
+# 这一项连 audit-waf/poc/lead/verify_fixes.sh 都缺：curl -F 生成 >16k 的 multipart
+# body 会落临时文件，WAF 读临时文件前 1MB 命中 filename 危险扩展名 → 403。
+check "reg-big-multipart"   403 "$(req -X POST -H 'Expect:' -F "file=@$ROOT/upload.bin;filename=shell.php" "$U/upload")"
+
+# 误伤对照：常规流量应为 200
+check "reg-fp-jwt"          200 "$(req -H 'Cookie: session=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcd; theme=dark' "$U/")"
+check "reg-fp-accept-lang"  200 "$(req -H 'Accept-Language: zh-CN;q=0.9,en;q=0.8' "$U/")"
+check "reg-fp-referer-php"  200 "$(req -H 'Referer: https://example.com/index.php?id=1' "$U/")"
+check "reg-fp-json-body"    200 "$(req -X POST -H 'Content-Type: application/json' --data-binary '{"q":"hello world","page":2}' "$U/")"
 
 # 数据面启停：只替换 rules.json，不 reload/restart OpenResty。
 sed 's/"sites": {"1": {"enabled": true/"sites": {"1": {"enabled": false/' "$RULES_FILE" > "$ROOT/rules.next"

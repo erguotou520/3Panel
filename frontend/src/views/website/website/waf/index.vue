@@ -2,7 +2,26 @@
     <div v-loading="loading" class="waf-page">
         <!-- 总开关在容器页标题栏右侧（与站点选择器同一行），
              本页只承载启用后的配置与数据。 -->
-        <el-empty v-if="!wafEnabled" :description="$t('website.wafDisabledTip')" :image-size="80" />
+        <!-- WAF 未开启时仍保留「IP 名单订阅」入口（它是全局配置，与本站开关无关），
+             并按需提供直接开启 WAF 的按钮，避免站点设置页签下没有任何开启入口。 -->
+        <template v-if="!wafEnabled">
+            <template v-if="showIPList && activeTab === 'iplist'">
+                <IPListSetting />
+                <div class="waf-disabled-back">
+                    <el-button @click="closeIPListWhenDisabled">{{ $t('commons.button.back') }}</el-button>
+                </div>
+            </template>
+            <el-empty v-else :description="$t('website.wafDisabledTip')" :image-size="80">
+                <div class="waf-disabled-actions">
+                    <el-button v-if="showIPList" @click="openIPListWhenDisabled">
+                        {{ $t('website.wafIPList') }}
+                    </el-button>
+                    <el-button v-if="showEnableButton" type="primary" :loading="enablingWAF" @click="onEnableWAF">
+                        {{ $t('waf.enableProtection') }}
+                    </el-button>
+                </div>
+            </el-empty>
+        </template>
 
         <el-tabs v-else v-model="activeTab" class="waf-tabs" @tab-change="onTabChange">
             <!-- ============ 1. 防护配置 ============ -->
@@ -628,7 +647,17 @@
                             </el-select>
                         </el-form-item>
                         <el-form-item :label="$t('website.wafAttackType')">
-                            <el-input v-model="logReq.attackType" clearable class="p-w-150" />
+                            <!-- 后端按 attack_type = ? 精确匹配，自由文本几乎查不到结果。
+                                 选项直接复用统计接口已返回的攻击类型集合。 -->
+                            <el-select
+                                v-model="logReq.attackType"
+                                clearable
+                                class="p-w-150"
+                                :placeholder="$t('commons.table.all')"
+                            >
+                                <el-option :label="$t('commons.table.all')" value="" />
+                                <el-option v-for="t in stat.attackType" :key="t.key" :label="t.key" :value="t.key" />
+                            </el-select>
                         </el-form-item>
                         <el-form-item label="IP">
                             <el-input v-model="logReq.ip" clearable class="p-w-150" />
@@ -800,6 +829,7 @@ import {
     listWAFIPGroups,
     getWAFGEOStatus,
     deleteWAFIPGroup,
+    operateWebsiteWAF,
     type WAFWebhookMethod,
     type WAFWebhookAuthType,
 } from '@/api/modules/waf';
@@ -829,14 +859,45 @@ const props = defineProps({
     // 独立页面（/websites/waf）把 IP 名单订阅并进来，只在这一层出 tabs；
     // 站点详情页里的 WAF 标签不显示它，避免两层 tabs 套娃。
     showIPList: { type: Boolean, default: false },
+    // 站点设置页签没有外层总开关，需要在未开启的空状态里给出开启入口；
+    // 独立页面工具栏已有总开关，不必重复显示。
+    showEnableButton: { type: Boolean, default: false },
 });
 
 // 外层页面据此收起站点选择器与总开关：IP 名单订阅是全局配置，
-// 当前页签下站点维度没有意义。
-const emit = defineEmits(['tab-change']);
+// 当前页签下站点维度没有意义。waf-enabled 用于让父组件刷新 website.wafEnabled。
+const emit = defineEmits(['tab-change', 'waf-enabled']);
 
 const loading = ref(false);
 const activeTab = ref<'protect' | 'rules' | 'ipgroup' | 'stat' | 'logs' | 'iplist'>('protect');
+
+// 站点设置页签没有外层总开关：复用独立入口的 operateWebsiteWAF 直接开启，
+// 成功后通知父组件刷新 website.wafEnabled，由 props 驱动本组件切到配置视图。
+const enablingWAF = ref(false);
+const onEnableWAF = async () => {
+    if (!props.websiteId) return;
+    enablingWAF.value = true;
+    try {
+        await operateWebsiteWAF(props.websiteId, 'enable');
+        MsgSuccess(i18n.global.t('commons.msg.operationSuccess'));
+        emit('waf-enabled');
+    } catch {
+        // 请求拦截器已提示后端原因
+    } finally {
+        enablingWAF.value = false;
+    }
+};
+
+// WAF 未开启时 tabs 不渲染，用 activeTab 平级切到 IP 名单订阅；
+// 同时同步 tab-change，让外层独立页面收起站点选择器（与 iplist 页签语义一致）。
+const openIPListWhenDisabled = () => {
+    activeTab.value = 'iplist';
+    emit('tab-change', 'iplist');
+};
+const closeIPListWhenDisabled = () => {
+    activeTab.value = 'protect';
+    emit('tab-change', 'protect');
+};
 
 const rules = ref<any[]>([]);
 const logs = ref<any[]>([]);
@@ -1143,14 +1204,16 @@ const loadIPGroups = async () => {
     ipGroups.value = res.data || [];
 };
 
-const geoStatus = ref<{ available: boolean; path: string }>({ available: true, path: '' });
+// 默认「不可用」而非「可用」：拿不到状态时保守告警，避免 GeoIP 缺失 /
+// 接口失败时界面误报正常、地理规则静默不生效。
+const geoStatus = ref<{ available: boolean; path: string }>({ available: false, path: '' });
 
 const loadGeoStatus = async () => {
     try {
         const res = await getWAFGEOStatus();
-        geoStatus.value = res.data || { available: true, path: '' };
+        geoStatus.value = res.data || { available: false, path: '' };
     } catch (e) {
-        geoStatus.value = { available: true, path: '' };
+        geoStatus.value = { available: false, path: '' };
     }
 };
 
@@ -1326,7 +1389,11 @@ const setupRuleSortable = async () => {
             list.forEach((r: any, i: number) => {
                 r.priority = (i + 1) * 10;
             });
-            rules.value = rules.value.map((r: any) => list.find((x: any) => x.id === r.id) || r);
+            // 把当前 scope 的新顺序真正写回 rules.value：只重排属于该 scope 的槽位，
+            // 其它 scope 的规则保持原有位置。之前按旧数组原地 map 替换对象引用，
+            // 数组顺序从未变化，onSaveRuleOrder 取到的仍是旧 ids。
+            let cursor = 0;
+            rules.value = rules.value.map((r: any) => (r.scope === ruleScope.value ? list[cursor++] ?? r : r));
         },
     });
 };
@@ -1344,7 +1411,8 @@ const onSaveRuleOrder = async () => {
     }
     await reorderWAFRules({ ids });
     MsgSuccess(i18n.global.t('website.wafSortSaved'));
-    loadRules();
+    // 回读服务端权威顺序（后端会对 priority 做归一化），不要只依赖本地重排结果。
+    await loadRules();
 };
 
 const onResetRuleOrder = () => {
@@ -1370,18 +1438,28 @@ const openRuleDialog = (rule?: any) => {
     });
 };
 
-const onDelRule = (row: any) => {
-    deleteWAFRule(row.id).then(() => {
-        MsgSuccess(i18n.global.t('commons.msg.deleteSuccess'));
-        loadRules();
-    });
+const onDelRule = async (row: any) => {
+    await ElMessageBox.confirm(
+        i18n.global.t('website.wafRuleDeleteConfirm', { name: row.name }),
+        i18n.global.t('commons.button.delete'),
+        { type: 'warning' },
+    );
+    await deleteWAFRule(row.id);
+    MsgSuccess(i18n.global.t('commons.msg.deleteSuccess'));
+    loadRules();
 };
 
-const onLogRule = (row: any, action: string) => {
-    createRuleFromWAFLog(row.id, action).then(() => {
-        MsgSuccess(i18n.global.t('commons.msg.operationSuccess'));
-        loadRules();
-    });
+const onLogRule = async (row: any, action: string) => {
+    // 后端按整条日志的 IP 生成站点级、无 TTL 的永久放行规则，粒度是整 IP
+    // 而不是路径/攻击类型。确认框必须把作用域、粒度、有效期一次说清楚。
+    await ElMessageBox.confirm(
+        i18n.global.t('website.wafAddAllowConfirm'),
+        i18n.global.t('website.wafAddAllow'),
+        { type: 'warning' },
+    );
+    await createRuleFromWAFLog(row.id, action);
+    MsgSuccess(i18n.global.t('commons.msg.operationSuccess'));
+    loadRules();
 };
 
 const onFalsePositive = (row: any) => {
@@ -1422,6 +1500,8 @@ const onTabChange = (name: string | number) => {
         loadStat();
     } else if (tab === 'logs') {
         loadLogs();
+        // 攻击类型下拉复用统计接口返回的 attackType 集合，进入日志页时一并拉取。
+        loadStat();
     }
     tabLoaded.value[tab] = true;
 };
@@ -1463,6 +1543,20 @@ onMounted(() => {
 <style scoped>
 .waf-page {
     padding-bottom: 8px;
+}
+
+/* WAF 未开启时空状态里的入口按钮 */
+.waf-disabled-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 12px;
+}
+
+.waf-disabled-back {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 12px;
 }
 
 /* 页签：与 Element 默认样式区分一点，避免和上级页签混在一起看不出来 */

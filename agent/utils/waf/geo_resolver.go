@@ -84,7 +84,14 @@ func ResolveCountryCIDRs(mmdbPath string, codes []string, merge bool) (map[strin
 
 	reader, err := maxminddb.Open(mmdbPath)
 	if err != nil {
-		// 文件缺失/损坏都归为「不可用」，由调用方决定怎么呈现。
+		if os.IsNotExist(err) {
+			// GeoIP 库尚未下载/未挂载：正常降级，不打日志（首次启动常见）。
+			return nil, nil
+		}
+		// 文件存在却打不开/解析不了（损坏、被截断、权限问题）：不能静默当
+		// 「不可用」，否则用户配了 geo 规则却完全不生效且无从排查。
+		// 仍返回 (nil, nil)：不抛错、不让 WAF 启动失败，语义保持不变。
+		logGeoResolveFailure(fmt.Errorf("open geo db %q: %w", mmdbPath, err))
 		return nil, nil
 	}
 	defer func() { _ = reader.Close() }()
@@ -118,10 +125,12 @@ func ResolveCountryCIDRs(mmdbPath string, codes []string, merge bool) (map[strin
 	total := 0
 
 	networks := reader.Networks(maxminddb.SkipAliasedNetworks)
+	var skippedNetworks int
 	for networks.Next() {
 		var rec geoRecord
 		ipnet, err := networks.Network(&rec)
 		if err != nil || ipnet == nil {
+			skippedNetworks++
 			continue
 		}
 		code := rec.countryCode()
@@ -147,6 +156,11 @@ func ResolveCountryCIDRs(mmdbPath string, codes []string, merge bool) (map[strin
 				"geo database yields more than %d distinct networks; refusing to expand",
 				geoHardCapNetworks)
 		}
+	}
+	if skippedNetworks > 0 {
+		// 个别网段解码失败不该让整库解析失败，但也不能静默跳过：
+		// 累计数量并记日志，便于发现库损坏或被裁剪。
+		logGeoResolveFailure(fmt.Errorf("geo db %q: skipped %d malformed network record(s)", mmdbPath, skippedNetworks))
 	}
 	if err := networks.Err(); err != nil {
 		return nil, fmt.Errorf("traverse geo db: %w", err)

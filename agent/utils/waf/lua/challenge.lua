@@ -10,7 +10,10 @@ function _M.passed()
     if not token or not secret or secret == "" then
         return false
     end
-    local expires, signature = token:match("^(%d+)%.([%w_%-]+)$")
+    -- 签发侧用 ngx.encode_base64 标准 base64（字符集含 '+' '/'），
+    -- 旧正则 [%w_%-] 不接受这两个字符，约半数合法 cookie 首次解析即失败。
+    -- '+' '/' 在 Lua 字符类内是字面量；'-' 用 %- 转义，'=' '.' 一并兼容。
+    local expires, signature = token:match("^(%d+)%.([%w_+/=.%-]+)$")
     if not expires or tonumber(expires) < ngx.time() then
         return false
     end

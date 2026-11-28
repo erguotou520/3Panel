@@ -175,8 +175,8 @@ func SendWithOptions(opts Options, payload any, transport *http.Transport) error
 	return sendWebhookRequest(opts.Method, target, payload, transport)
 }
 
-func sendWebhookRequest(method string, url string, payload any, transport *http.Transport) error {
-	if url == "" {
+func sendWebhookRequest(method string, rawURL string, payload any, transport *http.Transport) error {
+	if rawURL == "" {
 		return fmt.Errorf("send webhook request failed: url is empty")
 	}
 	if payload == nil {
@@ -186,18 +186,24 @@ func sendWebhookRequest(method string, url string, payload any, transport *http.
 	if err != nil {
 		return fmt.Errorf("marshal webhook payload failed")
 	}
-	client := &http.Client{Timeout: RequestTimeout}
-	if transport != nil {
-		client.Transport = transport
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), RequestTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	// 发请求前完成 scheme/host 校验、解析后 IP 校验、IP 钉死与跳转策略。
+	prepared, err := prepareWAFClient(ctx, rawURL, transport)
+	if err != nil {
+		// err 是本地校验产生的固定文案（不含 URL/上游原文），可安全回显，
+		// 便于用户判断是协议/地址被拦还是解析失败。
+		return fmt.Errorf("webhook request failed: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prepared.url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create webhook request failed")
 	}
+	if prepared.hostHeader != "" {
+		req.Host = prepared.hostHeader
+	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	resp, err := client.Do(req)
+	resp, err := prepared.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("webhook request failed")
 	}
@@ -205,38 +211,46 @@ func sendWebhookRequest(method string, url string, payload any, transport *http.
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("webhook response status code: %d", resp.StatusCode)
 	}
-	respBody, err := io.ReadAll(resp.Body)
+	// 限制读取量，避免超大/恶意响应体撑爆内存；超限按失败处理，不解析原文。
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes+1))
 	if err != nil {
 		return fmt.Errorf("read webhook response failed")
 	}
+	if len(respBody) > MaxResponseBodyBytes {
+		return fmt.Errorf("webhook response exceeded size limit")
+	}
+	return parseWAFProviderResponse(method, respBody)
+}
+
+// parseWAFProviderResponse 解析各家上游返回码，判断成功/失败。
+//
+// 只回显 errcode/code 这类数字摘要与固定提示，绝不把 errmsg/msg 原文拼进
+// error：响应体来自用户配置的上游（可能是内网自建服务），原文可能含 token、
+// 内网拓扑等敏感内容，且会经 ErrorWithDetail 原样回显前端。解析不出 JSON
+// 时按成功处理（沿用原有行为，避免误报）。
+func parseWAFProviderResponse(method string, respBody []byte) error {
+	const hint = "; check the provider's keyword/sign/IP allowlist settings"
 	switch method {
 	case constant.WeCom, constant.DingTalk:
 		var result struct {
-			Errcode int    `json:"errcode"`
-			Errmsg  string `json:"errmsg"`
+			Errcode int `json:"errcode"`
 		}
 		if err := json.Unmarshal(respBody, &result); err != nil {
 			return nil
 		}
 		if result.Errcode != 0 {
-			// 带上上游的 errcode/errmsg：钉钉的关键词不匹配、签名校验失败、
-			// 企微的机器人被移出群，都会走到这里。只回一句「rejected」的话，
-			// 用户在界面上看到的就是「通知发不出去」，无从自查。
-			return fmt.Errorf("webhook provider rejected response: errcode=%d, errmsg=%s",
-				result.Errcode, strings.TrimSpace(result.Errmsg))
+			return fmt.Errorf("webhook provider rejected the request (errcode=%d)%s", result.Errcode, hint)
 		}
 	case constant.FeiShu:
 		var result struct {
-			StatusCode int    `json:"StatusCode"`
-			Code       int    `json:"code"`
-			Msg        string `json:"msg"`
+			StatusCode int `json:"StatusCode"`
+			Code       int `json:"code"`
 		}
 		if err := json.Unmarshal(respBody, &result); err != nil {
 			return nil
 		}
 		if result.StatusCode != 0 || result.Code != 0 {
-			return fmt.Errorf("webhook provider rejected response: code=%d, msg=%s",
-				result.Code, strings.TrimSpace(result.Msg))
+			return fmt.Errorf("webhook provider rejected the request (code=%d)%s", result.Code, hint)
 		}
 	}
 	return nil
