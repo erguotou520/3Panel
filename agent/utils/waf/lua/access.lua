@@ -81,6 +81,16 @@ local function render_block_page(cfg, default_title, default_body)
     return ngx_exit(403)
 end
 
+-- 规则文件存在却读不出 / 解析失败，且没有可用快照：不能静默放行全部流量。
+-- 用 503 而不是 403 —— 这是服务端配置故障，不是客户端被拦截；用 403 会
+-- 被误读成"管理员的拦截页"，用 503 才能让监控和负载均衡正确判定。
+local function waf_unavailable_page()
+    ngx.status = 503
+    ngx.header.content_type = "text/plain; charset=utf-8"
+    ngx.say("WAF configuration unavailable")
+    return ngx_exit(503)
+end
+
 -- 维护模式：所有请求返回维护页，状态码 503（Service Unavailable）而不是 403——
 -- 503 表达"服务暂时不可用"，对搜索引擎与监控都更准确；403 会被当成客户端错误。
 local function maintenance_page(cfg)
@@ -447,7 +457,14 @@ local function access_main()
         rules_started = true
     end
     local state = rules.get_site_state_cached(ngx.var.waf_site_id)
-    if not state or (state.site and state.site.enabled == false) then
+    if not state then
+        -- 文件不存在 = 站点尚未导出，正常放行；文件存在但读不了/坏了 = fail-closed。
+        if rules.load_failure() then
+            return waf_unavailable_page()
+        end
+        return
+    end
+    if state.site and state.site.enabled == false then
         return
     end
 

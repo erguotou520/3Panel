@@ -3,7 +3,7 @@
 > 状态日期：**2026-11-12**（第二轮 P2/P3 修复之后）。
 > 定位：对标 1Panel 商业版 WAF 与雷池（SafeLine）的**自研规则 / 语义检测引擎**；当前代码**不含任何 ML / 机器学习模块**，也没有虚拟补丁引擎。
 > 范围：仅覆盖 3Panel 管理的 OpenResty 服务，不接管或修改用户自行部署的 Nginx。
-> 阅读须知：**§0 是真实部署验证与已实现事实；§2 是产品设计稿 / 规划清单，其中大量条目尚未实现**。请勿据 §2 判断当前能力；每条均已标注状态。历史实测与修复记录见 [`../audit-waf/WAF修复与验证.md`](../audit-waf/WAF修复与验证.md)。
+> 阅读须知：**§0 是真实部署验证与已实现事实；§2 是产品设计稿 / 规划清单，其中大量条目尚未实现**。请勿据 §2 判断当前能力；每条均已标注状态。历史审计与逐条修复验证记录按安全策略单独归档（含未修复项的定位与可运行 PoC），**不随仓库分发**，避免公开披露未修复漏洞。
 
 **状态图例**：`[已实现]` 代码中有且可用 · `[部分实现]` 能力存在但有缺口/缓解 · `[规划中]` 设计稿，未实现 · `[未实现]` 明确不做或全链路缺失 · `[未验证]` 无可靠结论
 
@@ -16,7 +16,7 @@
 **真实部署过程中发现并修复的缺陷（历史验收的直接产物）**
 
 1. **面板无法启动**：`packaging/install.sh` 默认入口是 `/`，被原样写进 `settings.SecurityEntrance`；`core/init/router` 用它拼 `GET "//"`，与显式注册的 `GET "/"` 撞车，面板启动即 `panic: handlers are already registered for path '/'`。已在 `AuthService.GetSecurityEntrance` / `checkEntrance` 统一归一化掉首尾斜杠。
-2. **WAF 无法开启（`nginx -t` 失败）**：镜像自带的 `1pwaf/data/conf/waf.conf` 已声明 `lua_package_path`，面板再往同一 `http` 块注入一条即报 `directive is duplicate`，开启 WAF 直接 500。改为只注入 `lua_shared_dict waf_dict`，模块目录交由 `entry.lua` 依据自身路径拼进 `package.path`。
+2. **WAF 无法开启（`nginx -t` 失败）**：镜像自带的 `1pwaf/data/conf/waf.conf` 已声明 `lua_package_path`，面板再往同一 `http` 块注入一条即报 `directive is duplicate`，开启 WAF 直接 500。改为只注入 `lua_shared_dict`（`waf_dict` / `waf_cc_dict` / `waf_log_dict` 三个），模块目录交由 `entry.lua` 依据自身路径拼进 `package.path`。
 3. **WAF 开启后所有请求 500（两处）**：
    - `entry.lua` 的 `package.path` 前缀错算一层目录（`/www/waf/` 而非 `/www/`），`require("waf.access")` 找不到文件；
    - `rules.lua` 对 JSON `null` 取长度。Go 把 nil 切片导出成 `null`，`cjson.safe` 解出来是 lightuserdata，在 Lua 里是**真值**，`x or {}` 兜不住，`#` 直接抛 `attempt to get length of ... a userdata value`。已加 `table_of()` 兜底。**本地 e2e 测不出后者**——`waf_test.lua` 的模拟解码器返回真 `nil`，只有真实 cjson 才暴露。
@@ -81,11 +81,25 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 
 ### 第二轮修复与遗留（2026-11-12）
 
-本轮为 P2/P3 修复轮，Go 控制面、Lua 数据面、前端三组并行完成；Go 全量 `go test ./...` 通过、Lua `waf_test.lua` 628 passed。**完整清单与逐条验证见 [`../audit-waf/WAF修复与验证.md`](../audit-waf/WAF修复与验证.md) 第 4 节**，此处仅列与本文能力判断相关的要点：
+本轮为 P2/P3 修复轮，Go 控制面、Lua 数据面、前端三组并行完成；Go 全量 `go test ./...` 通过、Lua `waf_test.lua` 628 passed。**完整清单与逐条验证单独归档，不随仓库分发**（理由见文首阅读须知），此处仅列与本文能力判断相关的要点：
 
 - 已修（摘）：CSV 公式注入、Webhook SSRF 加固、`IngestLogs` 流式+上限、站点级 `log` 规则短路全局名单、`waflog` 写失败不推进游标、challenge token 正则兼容标准 base64、Webhook 加签 secret 加密入库、规则 `matchValue` 后端按 `matchType` 校验、GeoIP.mmdb 下载校验与原子落盘、Lua 模块原子写、非法 regex/expr 规则打 WARN、前端 10 项。
 - 第三轮（2026-11-28）再收口三处：challenge 通过后不再整体跳过 CC（改为阈值放大 10 倍，超限直接拦截；cookie 3600s→900s 并绑定 host）、新建 allow 规则禁止匹配 UA/cookie/referer/header 等可伪造维度、日志缺 `path` 时不再降级为整 IP 加白。Lua `waf_test.lua` 现 737 passed。
-- **仍未修 / 需决策的遗留**（勿写成已实现）：多租户共享挂载可读全平台 WAF 规则；`dict` 满时 CC/日志仍 fail-open；`rules.json` 不可读/dict 写失败时 fail-open；日志队列独立 dict（P2-11）；challenge 一次性 nonce（已改为挑战后仍计数，nonce 需服务端状态）；**`redirect` 动作后端/数据面/前端全链路未实现**；P2-12 审计注解仅覆盖写操作。单测里的 `ngx.re` 是 Lua pattern 近似实现（只覆盖分支），真实 PCRE 语义仍由 `e2e_smoke.sh` 验证。
+- 第四轮（2026-11-28）收口共享字典与规则加载的 fail-open：
+  - 共享内存按故障域拆成 `waf_dict`（规则快照/探针，32m）、`waf_cc_dict`（CC 计数，16m）、`waf_log_dict`（日志队列，16m）。此前三者共用一个 32m 字典，任一功能打满会同时拖垮另外两个。`wafEnsureHTTPConfig` 逐个补齐缺失字典，已存在的保留运维自定义大小。**存量部署**在下次「开启任一站点 WAF」时补齐并 reload；在此之前 Lua 自动退回 `waf_dict`，功能不中断，只是没有隔离。
+  - 字典不可用（未声明 / 已满 / `incr` 异常）时**不再整体放行**：CC 降级为每 worker 有界本地计数（2048 键，仍按窗口统计、超限照常处置）；日志队列不可用时事件直接追加落盘。两者在剩余空间低于 20% 时调用 `flush_expired` 回收并打 WARN。
+  - `rules.json` 区分「不存在」与「坏了」：文件不存在 = 尚未导出，按未启用正常放行；文件存在但不可读 / 解析失败且**没有可用快照**时返回 **503**（配置故障，不静默放行全部流量）；已有快照则继续用旧快照并记 ERR。
+  - Lua `waf_test.lua` 现 **743 passed**。
+- **仍未修 / 需决策的遗留**（勿写成已实现）：多租户共享挂载可读全平台 WAF 规则（需改 PHP 容器挂载模型并配套迁移/灰度）；**`redirect` 动作后端/数据面/前端全链路未实现**；P2-12 审计注解仅覆盖写操作；challenge 无一次性 nonce（当前挑战不是交互式提交，没有可绑定 nonce 的递交环节，已用 900s TTL + host 绑定 + 挑战后仍计数缓解）。单测里的 `ngx.re` 是 Lua pattern 近似实现（只覆盖分支），真实 PCRE 语义仍由 `e2e_smoke.sh` 验证。
+
+### 多租户挂载隔离（未实施，方案）
+
+现状：每个 PHP 运行时容器都挂载 `${PANEL_WEBSITE_DIR}:/www/`，而 WAF 产物位于 `${WEBSITE_DIR}/waf`（容器内 `/www/waf`）。因此任一被攻陷的 PHP 站点都能读取全平台 `rules.json`（含所有站点的 IP 名单与规则）、`wl_v2.bin` 与 Lua 模块；容器以 root 运行时还可写这些文件，等于可以自行关闭 WAF。
+
+这不是一处能顺手改掉的缺陷：挂载关系来自 OpenResty / PHP 应用的容器定义，改动会改变所有既有站点的容器内目录视图。建议分两步：
+
+1. **WAF 产物搬出站点目录**：迁到独立宿主目录（如 `<BaseDir>/3panel/waf`），只给 OpenResty 容器增加 `<BaseDir>/3panel/waf:/www/waf`。容器内路径保持 `/www/waf` 不变，nginx 配置与 Lua 模块无需修改；升级时搬运旧目录并保留一份回滚副本。
+2. **收窄 PHP 容器挂载**：把 `${PANEL_WEBSITE_DIR}:/www/` 改为 `${PANEL_WEBSITE_DIR}/sites/<alias>:/www/sites/<alias>`，彻底隔离站点之间的文件读取。这一步会改变已有站点的容器内目录结构（`/www` 下不再有其他站点），必须灰度并提供回滚。
 
 ---
 
@@ -138,7 +152,7 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 - `[部分实现]` GeoIP / ASN 维度策略：GeoIP 归属地已实现；封禁国家/IDC 网段策略与 ASN 联动未完整（第二轮补了 `GeoIP.mmdb` 下载校验，`geo_resolver` 区分缺失/损坏）
 - `[规划中]` API 资产自动发现与参数基线，偏离基线告警
 - `[部分实现]` 规则热更新：本地 `rules.json` 定时热加载（5s TTL）已实现；**远程规则订阅源未实现**（当前只有 IP 名单订阅，不是规则订阅）
-- `[部分实现]` CC 防护：QPS 限流已实现；挑战通过后不再跳过计数（阈值放大 10 倍，超限直接拦截）；慢速攻击识别未实现；`dict` 满时仍 fail-open（见 §0 遗留）
+- `[部分实现]` CC 防护：QPS 限流已实现；挑战通过后不再跳过计数（阈值放大 10 倍，超限直接拦截）；慢速攻击识别未实现；共享字典不可用时降级为每 worker 本地计数（仍在限流，但阈值跨 worker 不聚合）
 - `[未实现]` 虚拟补丁：针对公开 CVE 的临时拦截规则（**当前无 CVE 规则热更新 / 虚拟补丁引擎**；§0 的"按路径模板聚合虚拟补丁"仅为规划方向）
 
 #### 协议覆盖（设计稿，随 P1 完成）

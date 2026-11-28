@@ -11,11 +11,55 @@ local CURSOR_KEY = QUEUE_PREFIX .. "cursor"
 local SCHEDULED_KEY = QUEUE_PREFIX .. "scheduled"
 local BATCH_SIZE = 500
 
+-- 日志队列使用独立字典（waf_log_dict）：与 CC 计数、规则快照分开。
+-- 此前三者共用一个 32m 字典，攻击日志暴涨会把字典打满，连带让限流与规则
+-- 快照读取一起失效。
+local DICT_NAMES = { "waf_log_dict", "waf_dict" }
+
+local function get_dict()
+    for _, name in ipairs(DICT_NAMES) do
+        local d = ngx.shared[name]
+        if d then return d, name end
+    end
+    return nil, nil
+end
+
+-- 队列不可用时的兜底：直接追加到事件文件。
+-- 请求路径上做一次 IO 只在降级状态发生（字典未声明 / 已满 / 分配失败），
+-- 换来的是事件不再静默丢失 —— 旧实现在这些分支直接 return false，日志就
+-- 永久消失了。
+local function append_direct(line)
+    local path = config.get_log_path()
+    local f, err = io.open(path, "a")
+    if not f then
+        ngx_log(ERR, "[waf] log queue unavailable and cannot open ", path, ": ", tostring(err))
+        return false
+    end
+    local ok, write_err = f:write(line, "\n")
+    f:close()
+    if not ok then
+        ngx_log(ERR, "[waf] direct log append failed: ", tostring(write_err))
+        return false
+    end
+    return true
+end
+
+-- 剩余空间低于 20% 时回收过期键（过期键不会主动释放，只会在写入时覆盖）。
+local function maybe_reclaim(dict)
+    local free = dict.free_space and dict:free_space()
+    local capacity = dict.capacity and dict:capacity()
+    if free and capacity and capacity > 0 and free < capacity * 0.2 then
+        if dict.flush_expired then dict:flush_expired(1000) end
+        ngx_log(ERR, "[waf] log queue dict low free space: ", free, "/", capacity)
+    end
+end
+
 local schedule_flush
 
 local function flush(premature, path)
     if premature then return end
-    local dict = ngx.shared.waf_dict
+    local dict = get_dict()
+    if not dict then return end
     local cursor = tonumber(dict:get(CURSOR_KEY)) or 0
     local last = tonumber(dict:get(SEQ_KEY)) or 0
     local stop = math.min(last, cursor + BATCH_SIZE)
@@ -66,7 +110,8 @@ local function flush(premature, path)
 end
 
 schedule_flush = function(path)
-    local dict = ngx.shared.waf_dict
+    local dict = get_dict()
+    if not dict then return false end
     if dict:add(SCHEDULED_KEY, true, 5) then
         local ok, err = ngx.timer.at(0.05, flush, path)
         if not ok then
@@ -86,19 +131,27 @@ function _M.emit(event)
     if not line then
         return false
     end
-    local dict = ngx.shared.waf_dict
+    local dict, dict_name = get_dict()
+    if not dict then
+        ngx_log(ERR, "[waf] no shared dict for log queue (waf_log_dict/waf_dict missing), ",
+            "writing event directly")
+        return append_direct(line)
+    end
+    maybe_reclaim(dict)
     local seq, err = dict:incr(SEQ_KEY, 1, 0)
     if not seq then
-        ngx_log(ERR, "[waf] cannot allocate log queue sequence: ", err)
-        return false
+        -- 队列满或字典异常：直接落盘，避免事件静默丢失。
+        ngx_log(ERR, "[waf] cannot allocate log queue sequence on ", dict_name,
+            ": ", tostring(err), "; writing event directly")
+        return append_direct(line)
     end
     local ok, set_err = dict:set(QUEUE_PREFIX .. seq, line, 60)
     if not ok then
-        -- seq 已占用，该位置成为永久空洞（seq 单调、不复用）；事件在此
-        -- 丢弃且 emit 返回 false。flush 会跳过空洞、只提交确有内容的 seq，
-        -- 不会因空洞丢事件，也不会卡住管道（见 flush 内说明）。
-        ngx_log(ERR, "[waf] cannot enqueue log event: ", set_err)
-        return false
+        -- seq 已占用，该位置成为永久空洞（seq 单调、不复用）。事件改为直接
+        -- 落盘，不再丢弃；flush 会跳过空洞、只提交确有内容的 seq。
+        ngx_log(ERR, "[waf] cannot enqueue log event on ", dict_name, ": ",
+            tostring(set_err), "; writing event directly")
+        return append_direct(line)
     end
     return schedule_flush(config.get_log_path())
 end

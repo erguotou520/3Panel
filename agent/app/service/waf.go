@@ -137,6 +137,21 @@ func (w WAFService) SetWebsiteWAF(websiteID uint, enable bool) error {
 	return nil
 }
 
+// wafSharedDicts WAF 使用的共享内存字典，按故障域拆分。
+//
+// 早期只声明一个 32m 的 waf_dict，CC 计数、日志队列、规则快照、探针全部塞在
+// 一起：任意一侧把字典打满，另外两侧会同时失效（限流静默放行、日志静默丢失、
+// 规则读不到）。拆成三个字典后，故障被限制在单个功能内，Lua 侧在各自字典
+// 不可用时还有降级路径（见 cc.lua / waflog.lua）。
+var wafSharedDicts = []struct {
+	Name string
+	Size string
+}{
+	{"waf_dict", "32m"},
+	{"waf_cc_dict", "16m"},
+	{"waf_log_dict", "16m"},
+}
+
 // wafEnsureHTTPConfig 确保 openresty nginx.conf 的 http 块声明 waf 共享内存字典（幂等）
 //
 // 这里刻意不注入 lua_package_path：镜像自带的 1pwaf/data/conf/waf.conf 已经声明过该
@@ -161,14 +176,25 @@ func wafEnsureHTTPConfig() error {
 	if httpBlock == nil {
 		return fmt.Errorf("http block not found in nginx.conf")
 	}
-	// CC 计数与挑战所需的共享内存字典。不能用“是否存在任意共享字典”代替 waf_dict 检查。
+	// 逐个补齐缺失的字典，已存在的保留运维自定义大小，不覆盖。
+	existing := make(map[string]bool)
 	for _, directive := range httpBlock.FindDirectives("lua_shared_dict") {
 		params := directive.GetParameters()
-		if len(params) > 0 && params[0] == "waf_dict" {
-			return nil
+		if len(params) > 0 {
+			existing[params[0]] = true
 		}
 	}
-	httpBlock.UpdateDirective("lua_shared_dict", []string{"waf_dict", "32m"})
+	added := false
+	for _, dict := range wafSharedDicts {
+		if existing[dict.Name] {
+			continue
+		}
+		httpBlock.UpdateDirective("lua_shared_dict", []string{dict.Name, dict.Size})
+		added = true
+	}
+	if !added {
+		return nil
+	}
 	rootConfig.FilePath = mainConfPath
 	if err := nginx.WriteConfig(rootConfig, nginx.IndentedStyle); err != nil {
 		return err

@@ -209,6 +209,9 @@ local function reset_state()
     T.dict_store = {}
     ngx.status = nil
     ngx.shared.waf_dict = new_dict()
+    -- 三个字典按生产配置分开：规则快照 / CC 计数 / 日志队列。
+    ngx.shared.waf_cc_dict = new_dict()
+    ngx.shared.waf_log_dict = new_dict()
     -- 生产环境的 ngx.re 是 PCRE；单测默认不安装，让既有断言继续走 Lua 兜底
     -- 分支。需要覆盖生产候选筛的用例自行临时挂载 ngx.re（见文件末尾 P3-1）。
     ngx.re = nil
@@ -3069,7 +3072,7 @@ do
     T.vars.waf_log_path = "/tmp/waf_test_events.log"
     os.remove("/tmp/waf_test_events.log")
     local waflog = require("waf.waflog")
-    local dict = ngx.shared.waf_dict
+    local dict = ngx.shared.waf_log_dict
 
     local real_open = io.open
     local failing = {
@@ -3155,6 +3158,76 @@ do
     check("P3-1 生产候选筛分支确实被调用", re_calls > 0)
     -- 单测里恢复为「未安装」，避免影响后续用例
     ngx.re = nil
+end
+
+-- ==================== 2026-11-28 第四轮：字典拆分 / 降级 / fail-closed ====================
+
+-- CC 共享字典不可用（未声明 / 满 / incr 异常）时，不再整体放行，
+-- 改为 worker 本地有界计数，超限照常处置。
+do
+    reset_state()
+    reset_modules()
+    T.vars.remote_addr = "10.9.9.9"
+    ngx.shared.waf_cc_dict = nil
+    ngx.shared.waf_dict = nil
+    local cc_mod = require("waf.cc")
+    local conf = {limit = 3, window = 60, action = "deny"}
+    local allowed = 0
+    for _ = 1, 3 do
+        if cc_mod.check(conf) == nil then allowed = allowed + 1 end
+    end
+    check("F1 无共享字典时前 N 次仍放行（降级计数）", allowed == 3)
+    check("F1 无共享字典时超限仍拦截", cc_mod.check(conf) == "deny")
+end
+
+-- 日志队列字典不可用时，事件直接落盘而不是丢弃。
+do
+    reset_state()
+    reset_modules()
+    T.vars.waf_log_path = "/tmp/waf_test_fallback.log"
+    os.remove("/tmp/waf_test_fallback.log")
+    ngx.shared.waf_log_dict = nil
+    ngx.shared.waf_dict = nil
+    local waflog = require("waf.waflog")
+    local ok = waflog.emit({websiteId = 1, attackType = "fallback_marker", action = "deny", ip = "1.2.3.4"})
+    check("F2 队列不可用时 emit 仍成功", ok == true)
+    local fh = io.open("/tmp/waf_test_fallback.log", "r")
+    local line = fh and fh:read("*l")
+    if fh then fh:close() end
+    local evt = line and json.decode(line)
+    check("F2 事件直接落盘且内容完整", evt ~= nil and evt.attackType == "fallback_marker")
+    os.remove("/tmp/waf_test_fallback.log")
+end
+
+-- rules.json 存在但损坏：没有可用快照时必须 503，而不是把全部流量放行。
+do
+    reset_state()
+    reset_modules()
+    local fh = assert(io.open(RULES_FILE, "w"))
+    fh:write("{not json")
+    fh:close()
+    T.vars.waf_rules_path = RULES_FILE
+    T.vars.waf_site_id = "1"
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/"
+    T.vars.request_uri = "/"
+    local access = package.loaded["waf.access"]
+    run(function() access.run() end)
+    check("F3 规则损坏且无快照时返回 503", ngx.status == 503)
+end
+
+-- 规则文件不存在（尚未导出）仍按「未启用」正常放行，不能误判成故障。
+do
+    reset_state()
+    reset_modules()
+    T.vars.waf_rules_path = "/tmp/waf_test_missing_rules.json"
+    T.vars.waf_site_id = "1"
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/"
+    T.vars.request_uri = "/"
+    local access = package.loaded["waf.access"]
+    run(function() access.run() end)
+    check("F4 规则文件不存在时正常放行", ngx.status == nil)
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))

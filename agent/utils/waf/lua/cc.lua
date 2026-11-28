@@ -5,14 +5,25 @@ local _M = {}
 
 local iputils = require("waf.iputils")
 
-local dict = ngx.shared.waf_dict
+-- CC 计数使用独立字典（waf_cc_dict），与日志队列（waf_log_dict）、规则快照
+-- （waf_dict）分开。此前三者共用一个 32m 字典：任一功能把字典打满，另外两个
+-- 会同时失效。升级后 nginx.conf 尚未补齐字典时退回 waf_dict，保证不中断。
+local DICT_NAMES = { "waf_cc_dict", "waf_dict" }
+
+local function get_dict()
+    for _, name in ipairs(DICT_NAMES) do
+        local d = ngx.shared[name]
+        if d then return d, name end
+    end
+    return nil, nil
+end
+
 local WINDOW = 60 -- 秒，固定窗口
 
 -- byUri 维度：URI 用 crc32 取模分桶，而不是整串拼进 key。
--- 旧实现 key 里带完整 URI，唯一 URL 可以无限制造 shared-dict 键，把 32m 的
--- waf_dict（CC / probe / 攻击日志 / 规则快照共用）打满 —— 之后 incr 失败，
--- CC 静默放行、日志静默丢失。「不同 URI 分开计数」的语义保留，碰撞率 1/256，
--- 属于有界近似的可接受代价。
+-- 旧实现 key 里带完整 URI，唯一 URL 可以无限制造 shared-dict 键，把共享字典
+-- 打满 —— 之后 incr 失败。现在 CC 有独立字典且失败时降级为本地计数，
+-- 「不同 URI 分开计数」的语义保留，碰撞率 1/256，属于有界近似的可接受代价。
 local URI_BUCKETS = 256
 
 -- 取 URI 的定长桶号。生产环境用 ngx.crc32_short；单测 / 非 OpenResty 环境
@@ -22,6 +33,48 @@ local function uri_bucket(uri)
         return ngx.crc32_short(uri) % URI_BUCKETS
     end
     return iputils.str_hash(uri) % URI_BUCKETS
+end
+
+-- 共享字典不可用（未声明 / 已满 / incr 异常）时的降级计数。
+--
+-- 旧行为是直接 return nil —— 计数器一坏，限流就整体失效，攻击者只要把字典
+-- 打满就等于拿到了免检权。这里改成每个 worker 维护一份有界本地表，仍按同一
+-- 窗口统计，超限照常处置。内存上限固定（FALLBACK_MAX_KEYS），超出时整体重置：
+-- 降级计数本就是近似值，优先保证 worker 内存可控，同时不让"字典坏了"等于
+-- "完全不限流"。
+local FALLBACK_MAX_KEYS = 2048
+local fallback_counts = {}
+local fallback_size = 0
+
+local function fallback_count(key, window)
+    local now = ngx.now()
+    local slot = fallback_counts[key]
+    if slot and slot.expires > now then
+        slot.count = slot.count + 1
+        return slot.count
+    end
+    if not slot then
+        if fallback_size >= FALLBACK_MAX_KEYS then
+            fallback_counts = {}
+            fallback_size = 0
+            ngx.log(ngx.WARN, "[waf] cc fallback table full, resetting (degraded counting)")
+        end
+        fallback_size = fallback_size + 1
+    end
+    fallback_counts[key] = { count = 1, expires = now + window * 2 }
+    return 1
+end
+
+-- 低水位时回收过期键。共享 dict 的过期键不会被主动清理，只会在写入时才被
+-- 覆盖，长期运行后 free_space 会被历史桶吃掉。只在剩余空间低于 20% 时扫描
+-- 有限数量，避免每个请求都付遍历代价。
+local function maybe_reclaim(dict)
+    local free = dict.free_space and dict:free_space()
+    local capacity = dict.capacity and dict:capacity()
+    if free and capacity and capacity > 0 and free < capacity * 0.2 then
+        if dict.flush_expired then dict:flush_expired(1000) end
+        ngx.log(ngx.WARN, "[waf] cc shared dict low free space: ", free, "/", capacity)
+    end
 end
 
 -- cc_conf: {limit=100, window=60, action="deny"|"challenge"|"log", byUri=true/false}
@@ -40,9 +93,11 @@ function _M.check(cc_conf, relax_factor)
         limit = math.floor(limit * relax_factor)
         if limit < cc_conf.limit then limit = cc_conf.limit end
     end
+    local dict, dict_name = get_dict()
     if not dict then
-        ngx.log(ngx.ERR, "[waf] shared dict waf_dict missing, cc disabled")
-        return nil
+        -- 字典完全没声明（配置缺失）：仍用 worker 本地计数，不让限流静默消失。
+        ngx.log(ngx.ERR, "[waf] no shared dict for cc (waf_cc_dict/waf_dict missing), ",
+            "using per-worker fallback counter")
     end
     local ip = ngx.var.remote_addr or ""
     if ip == "" then
@@ -62,12 +117,17 @@ function _M.check(cc_conf, relax_factor)
     end
     -- The bucket is part of the key, so an atomic shared-dict increment avoids
     -- JSON decode/encode on every request. init_ttl bounds stale buckets.
-    local count, err = dict:incr(key, 1, 0, window * 2)
+    local count, err
+    if dict then
+        maybe_reclaim(dict)
+        count, err = dict:incr(key, 1, 0, window * 2)
+    end
     if not count then
-        -- dict 满 / incr 异常时仍然放行（fail-open：不能因为计数器坏了整站拒绝），
-        -- 但升级为 ERR，让面板侧能靠 error_log 发现「限流静默失效」。
-        ngx.log(ngx.ERR, "[waf] cc counter failed: ", tostring(err))
-        return nil
+        -- 共享字典不可用（满 / 未声明 / incr 异常）：降级为 worker 本地有界计数，
+        -- 而不是直接放行。旧实现 return nil 等于「字典一坏就完全不限流」。
+        ngx.log(ngx.ERR, "[waf] cc counter unavailable on dict ", tostring(dict_name),
+            ": ", tostring(err), "; using per-worker fallback counter")
+        count = fallback_count(key, window)
     end
     if count > limit then
         return cc_conf.action or "deny"
@@ -75,25 +135,27 @@ function _M.check(cc_conf, relax_factor)
     return nil
 end
 
--- 启动自检：cc 计数器依赖 lua_shared_dict waf_dict。
+-- 启动自检：cc 计数器依赖 lua_shared_dict（优先 waf_cc_dict，退回 waf_dict）。
 --
--- waf.conf 里 `lua_shared_dict waf_dict 32m` 若被注释掉或改名，check() 会在
--- 每个请求上打一条 ERR —— 但 nginx 的 error_log 在面板默认配置下是 notice
--- 级别，ERR 之外也可能被采样丢弃，表现为「限流就是不生效」且毫无线索。
--- 这里在 worker 初始化阶段一次性把结论写进日志，让静默失效可被定位。
+-- 字典若被注释掉或改名，check() 会每个请求打一条 ERR，且降级为 worker 本地
+-- 计数（跨 worker 不聚合）—— 面板上的限流阈值会明显偏松。nginx 的 error_log
+-- 在默认配置下是 notice 级别，逐请求 ERR 容易被淹没。这里在 worker 初始化
+-- 阶段一次性把结论写进日志，让降级状态可被定位。
 function _M.selfcheck()
+    local dict, dict_name = get_dict()
     if not dict then
-        ngx.log(ngx.ERR, "[waf] CC selfcheck FAILED: shared dict 'waf_dict' is not declared; ",
-            "check lua_shared_dict waf_dict in waf.conf — rate limiting will NOT run")
+        ngx.log(ngx.ERR, "[waf] CC selfcheck: no shared dict declared ",
+            "(waf_cc_dict / waf_dict); rate limiting will run in degraded per-worker mode")
         return false
     end
     local probe_key = "cc:selfcheck"
     local count, err = dict:incr(probe_key, 1, 0, 60)
     if not count then
-        ngx.log(ngx.ERR, "[waf] CC selfcheck FAILED: dict incr error: ", tostring(err))
+        ngx.log(ngx.ERR, "[waf] CC selfcheck FAILED: dict ", dict_name,
+            " incr error: ", tostring(err), "; requests will use the per-worker fallback")
         return false
     end
-    ngx.log(ngx.NOTICE, "[waf] CC selfcheck ok: shared dict 'waf_dict' usable")
+    ngx.log(ngx.NOTICE, "[waf] CC selfcheck ok: shared dict '", dict_name, "' usable")
     return true
 end
 

@@ -13,6 +13,11 @@ local cache = {
 }
 local refresh_started = false
 local state_cache = {}
+-- rules.json 加载失败状态："unreadable"（存在但读不了）/ "corrupt"（存在但解析失败）。
+-- 文件不存在视为「尚未导出」（正常状态），不置错。
+-- 只有「没有可用快照 + 确实存在故障」时才 fail-closed，避免一次坏的导出
+-- 把整站打挂；有旧快照时继续用旧快照。
+local load_failure = nil
 
 -- 名单文件格式：
 -- {
@@ -32,13 +37,33 @@ end
 
 local function refresh_rules(premature, path, content_key, lock_key)
     if premature then return end
-    local f = io.open(path, "r")
-    if f then
-        local content = f:read("*a")
-        f:close()
-        if install_raw(content) then
-            ngx.shared.waf_dict:set(content_key, content)
+    local f, open_err, open_errno = io.open(path, "r")
+    if not f then
+        -- 文件不存在 = 还没导出过，按「未启用」正常放行（ENOENT = 2）；
+        -- 其它错误（权限不足、路径是目录、fd 耗尽）属于配置故障，必须 fail-closed。
+        local not_found = (open_errno == 2)
+            or (open_errno == nil and open_err ~= nil
+                and tostring(open_err):find("No such file", 1, true) ~= nil)
+        if not not_found then
+            load_failure = "unreadable"
+            ngx.log(ngx.ERR, "[waf] cannot read rules file ", path, ": ", tostring(open_err),
+                " — failing closed until it becomes readable")
         end
+        return
+    end
+    local content = f:read("*a")
+    f:close()
+    if install_raw(content) then
+        load_failure = nil
+        ngx.shared.waf_dict:set(content_key, content)
+    elseif cache.data then
+        -- 已有可用快照：继续用旧快照。一次坏的导出不该让整站 503。
+        ngx.log(ngx.ERR, "[waf] rules file ", path,
+            " is not valid JSON — keeping the last good snapshot")
+    else
+        load_failure = "corrupt"
+        ngx.log(ngx.ERR, "[waf] rules file ", path,
+            " is not valid JSON and no snapshot is available — failing closed")
     end
 end
 
@@ -103,6 +128,11 @@ end
 local function load_rules()
     _M.start_refresh()
     return cache.data
+end
+
+-- 供 entry/access 判断是否要 fail-closed：返回 nil / "unreadable" / "corrupt"。
+function _M.load_failure()
+    return load_failure
 end
 
 local match_ops = {}
