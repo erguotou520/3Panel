@@ -44,7 +44,12 @@ local function refresh_rules(premature, path, content_key, lock_key)
         local not_found = (open_errno == 2)
             or (open_errno == nil and open_err ~= nil
                 and tostring(open_err):find("No such file", 1, true) ~= nil)
-        if not not_found then
+        if not_found then
+            -- 文件不存在 = 尚未导出，是正常态。必须清掉之前可能残留的
+            -- unreadable/corrupt 标记，否则「先权限错误、后删除文件重导出」
+            -- 这种修复流程会让该 worker 永久 503。
+            load_failure = nil
+        else
             load_failure = "unreadable"
             ngx.log(ngx.ERR, "[waf] cannot read rules file ", path, ": ", tostring(open_err),
                 " — failing closed until it becomes readable")

@@ -39,12 +39,36 @@ end
 --
 -- 旧行为是直接 return nil —— 计数器一坏，限流就整体失效，攻击者只要把字典
 -- 打满就等于拿到了免检权。这里改成每个 worker 维护一份有界本地表，仍按同一
--- 窗口统计，超限照常处置。内存上限固定（FALLBACK_MAX_KEYS），超出时整体重置：
--- 降级计数本就是近似值，优先保证 worker 内存可控，同时不让"字典坏了"等于
--- "完全不限流"。
+-- 窗口统计，超限照常处置。内存上限固定（FALLBACK_MAX_KEYS）：满了先清过期键，
+-- 仍满才整体重置 —— 直接重置会把攻击者自己的计数也归零，等于给了「填满降级表
+-- 即可重置配额」的入口。
 local FALLBACK_MAX_KEYS = 2048
 local fallback_counts = {}
 local fallback_size = 0
+
+-- 降级日志限频：字典坏掉时每个请求都打一条 ERR，会在被攻击期间把
+-- error_log 写爆（磁盘 IO 放大）。60 秒最多一条。
+local last_degraded_log = 0
+local function degraded_log(msg)
+    local now = ngx.now()
+    if now - last_degraded_log < 60 then return end
+    last_degraded_log = now
+    ngx.log(ngx.ERR, msg)
+end
+
+-- 先清过期键再考虑整体重置：直接清空会把攻击者自己那部分计数也归零，
+-- 等于给了一个「填满降级表即可重置配额」的入口。
+local function fallback_sweep(now)
+    local live = 0
+    for k, slot in pairs(fallback_counts) do
+        if slot.expires > now then
+            live = live + 1
+        else
+            fallback_counts[k] = nil
+        end
+    end
+    fallback_size = live
+end
 
 local function fallback_count(key, window)
     local now = ngx.now()
@@ -55,9 +79,12 @@ local function fallback_count(key, window)
     end
     if not slot then
         if fallback_size >= FALLBACK_MAX_KEYS then
-            fallback_counts = {}
-            fallback_size = 0
-            ngx.log(ngx.WARN, "[waf] cc fallback table full, resetting (degraded counting)")
+            fallback_sweep(now)
+            if fallback_size >= FALLBACK_MAX_KEYS then
+                fallback_counts = {}
+                fallback_size = 0
+                ngx.log(ngx.WARN, "[waf] cc fallback table full of live keys, resetting (degraded counting)")
+            end
         end
         fallback_size = fallback_size + 1
     end
@@ -66,15 +93,24 @@ local function fallback_count(key, window)
 end
 
 -- 低水位时回收过期键。共享 dict 的过期键不会被主动清理，只会在写入时才被
--- 覆盖，长期运行后 free_space 会被历史桶吃掉。只在剩余空间低于 20% 时扫描
--- 有限数量，避免每个请求都付遍历代价。
+-- 覆盖，长期运行后 free_space 会被历史桶吃掉。
+--
+-- 注意：flush_expired 会持字典锁并扫描上千个键，绝对不能每个请求都执行。
+-- 这里用字典自身的 add 做 2 秒一次的互斥标记（只占一个键，TTL 到期自动释放），
+-- 并发 worker 也只有一个会真正扫描。
+local RECLAIM_KEY = "cc:reclaim"
+local RECLAIM_INTERVAL = 2
+
 local function maybe_reclaim(dict)
-    local free = dict.free_space and dict:free_space()
-    local capacity = dict.capacity and dict:capacity()
-    if free and capacity and capacity > 0 and free < capacity * 0.2 then
-        if dict.flush_expired then dict:flush_expired(1000) end
-        ngx.log(ngx.WARN, "[waf] cc shared dict low free space: ", free, "/", capacity)
+    if not (dict.free_space and dict.capacity and dict.add) then return end
+    local free = dict:free_space()
+    local capacity = dict:capacity()
+    if not (free and capacity and capacity > 0 and free < capacity * 0.2) then
+        return
     end
+    if not dict:add(RECLAIM_KEY, true, RECLAIM_INTERVAL) then return end
+    if dict.flush_expired then dict:flush_expired(1000) end
+    ngx.log(ngx.WARN, "[waf] cc shared dict low free space: ", free, "/", capacity)
 end
 
 -- cc_conf: {limit=100, window=60, action="deny"|"challenge"|"log", byUri=true/false}
@@ -96,8 +132,8 @@ function _M.check(cc_conf, relax_factor)
     local dict, dict_name = get_dict()
     if not dict then
         -- 字典完全没声明（配置缺失）：仍用 worker 本地计数，不让限流静默消失。
-        ngx.log(ngx.ERR, "[waf] no shared dict for cc (waf_cc_dict/waf_dict missing), ",
-            "using per-worker fallback counter")
+        degraded_log("[waf] no shared dict for cc (waf_cc_dict/waf_dict missing), "
+            .. "using per-worker fallback counter")
     end
     local ip = ngx.var.remote_addr or ""
     if ip == "" then
@@ -115,6 +151,15 @@ function _M.check(cc_conf, relax_factor)
     if cc_conf.byUri then
         key = key .. ":" .. uri_bucket(ngx.var.uri or "")
     end
+    -- 已通过挑战的请求使用独立计数器。
+    --
+    -- 如果和未通过的请求共用一个桶，一个持有 challenge cookie 的客户端
+    -- （含能执行 JS 的爬虫）可以把计数推到 limit*10，把同一 NAT 出口 / IPv6
+    -- 前缀下的所有普通用户挤到 limit 以上，全部 403。分开后「降低惩罚」只作用
+    -- 于通过者自己。
+    if relax_factor and relax_factor > 1 then
+        key = key .. ":chal"
+    end
     -- The bucket is part of the key, so an atomic shared-dict increment avoids
     -- JSON decode/encode on every request. init_ttl bounds stale buckets.
     local count, err
@@ -125,8 +170,8 @@ function _M.check(cc_conf, relax_factor)
     if not count then
         -- 共享字典不可用（满 / 未声明 / incr 异常）：降级为 worker 本地有界计数，
         -- 而不是直接放行。旧实现 return nil 等于「字典一坏就完全不限流」。
-        ngx.log(ngx.ERR, "[waf] cc counter unavailable on dict ", tostring(dict_name),
-            ": ", tostring(err), "; using per-worker fallback counter")
+        degraded_log("[waf] cc counter unavailable on dict " .. tostring(dict_name)
+            .. ": " .. tostring(err) .. "; using per-worker fallback counter")
         count = fallback_count(key, window)
     end
     if count > limit then

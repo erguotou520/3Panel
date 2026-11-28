@@ -75,7 +75,10 @@ func signContent(secret string, timestampMs int64) string {
 func SignDingTalkURL(rawURL, secret string, now time.Time) (string, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("parse webhook url failed: %w", err)
+		// 不要 %w 包装原始错误：*url.Error 的文本包含完整 URL，
+		// 而钉钉 webhook 的 access_token 就在 query 里，错误会经
+		// TestWebhook → 响应 Message → 操作日志一路落库。
+		return "", fmt.Errorf("invalid webhook url")
 	}
 	ts := now.UnixMilli()
 	q := parsed.Query()

@@ -22,8 +22,11 @@ function _M.passed()
     if not token or not secret or secret == "" then
         return false
     end
-    -- 签发侧用 ngx.encode_base64 标准 base64（字符集含 '+' '/'），
-    -- 旧正则 [%w_%-] 不接受这两个字符，约半数合法 cookie 首次解析即失败。
+    -- 签发侧用 ngx.encode_base64。注意第二个参数 true 只是「去掉 padding」，
+    -- 字母表仍是标准 base64（含 '+' '/'），不是 url-safe 变体。
+    -- 旧正则 [%w_%-] 不接受这两个字符：SHA1 的 20 字节签名为 27 个字符，
+    -- 至少出现一个 '+'/'/' 的概率约 1-(62/64)^27 ≈ 58%，即近六成合法 cookie
+    -- 首次解析就失败，表现为挑战页反复 reload、用户永远过不去。
     -- '+' '/' 在 Lua 字符类内是字面量；'-' 用 %- 转义，'=' '.' 一并兼容。
     local expires, signature = token:match("^(%d+)%.([%w_+/=.%-]+)$")
     if not expires or tonumber(expires) < ngx.time() then

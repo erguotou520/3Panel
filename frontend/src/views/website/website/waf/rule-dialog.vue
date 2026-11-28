@@ -26,7 +26,7 @@
             </el-form-item>
             <el-form-item :label="$t('website.wafMatchType')">
                 <el-select v-model="form.matchType">
-                    <el-option v-for="t in matchTypes" :key="t" :label="t" :value="t" />
+                    <el-option v-for="t in availableMatchTypes" :key="t" :label="t" :value="t" />
                 </el-select>
             </el-form-item>
             <el-form-item :label="$t('website.wafMatchOp')">
@@ -163,6 +163,16 @@ const rules = reactive({
     required: [{ required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' }],
 });
 
+// allow 规则不能依赖客户端可伪造的维度（后端 validateAllowMatchType 会拒绝）。
+// 编辑存量 allow + ua 规则时要保留当前值，否则下拉框显示为空、一保存就把
+// matchType 改掉。
+const FORGEABLE_MATCH_TYPES = ['ua', 'referer', 'header', 'cookie'];
+const availableMatchTypes = computed(() =>
+    form.action === 'allow'
+        ? matchTypes.filter((t) => !FORGEABLE_MATCH_TYPES.includes(t) || t === form.matchType)
+        : matchTypes,
+);
+
 // 前端只做与后端一致的形态校验：http(s) 绝对地址，或单个 / 开头的站内路径。
 // 真正的安全校验在后端 validateWAFRedirectURL，这里是为了避免白填一遍再被拒。
 const redirectRules = [
@@ -247,6 +257,12 @@ const onSubmit = () => {
         // 否则数据库里会留下"deny + keepInspecting"这种无意义的组合。
         if (form.action !== 'allow') {
             form.keepInspecting = false;
+        }
+        // 新建 allow 规则时若还停在可伪造维度（ua/referer/header/cookie），
+        // 保存会被后端拒绝，这里回退到 ip。编辑态不动：存量 allow+ua 规则
+        // 后端是豁免的，改成 ip 反而会把「按 UA 放行」变成「放行整个 IP」。
+        if (!isEdit.value && form.action === 'allow' && FORGEABLE_MATCH_TYPES.includes(form.matchType)) {
+            form.matchType = 'ip';
         }
         // redirectUrl 只对 redirect 有意义；切换动作时清掉，避免旧目标残留在库里。
         if (form.action !== 'redirect') {

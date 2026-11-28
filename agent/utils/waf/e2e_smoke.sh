@@ -161,6 +161,10 @@ check "fp-js-doc"          200 "$(req "http://127.0.0.1:18080/read?p=learn%20jav
 # 函数与 18080 端口，不新建容器，生成的文件随 $ROOT 一起被 cleanup 删除。
 # ---------------------------------------------------------------------------
 U=http://127.0.0.1:18080
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: python3 is required to build regression fixtures" >&2
+    exit 1
+fi
 python3 - "$ROOT" <<'PY'
 import os, sys
 d = sys.argv[1]
@@ -199,8 +203,8 @@ H=(); for i in $(seq 1 100); do H+=(-H "X-Pad-$i: 1"); done; H+=(-H 'X-Custom: <
 check "reg-101st-header"    403 "$(req "${H[@]}" "$U/")"
 
 # P0-2：大 multipart 上传（filename=shell.php 且 body 超过 client_body_buffer_size）。
-# 这一项连 audit-waf/poc/lead/verify_fixes.sh 都缺：curl -F 生成 >16k 的 multipart
-# body 会落临时文件，WAF 读临时文件前 1MB 命中 filename 危险扩展名 → 403。
+# curl -F 生成 >16k 的 multipart body 会落临时文件，WAF 读临时文件前 1MB
+# 命中 filename 危险扩展名 → 403。
 check "reg-big-multipart"   403 "$(req -X POST -H 'Expect:' -F "file=@$ROOT/upload.bin;filename=shell.php" "$U/upload")"
 
 # 误伤对照：常规流量应为 200

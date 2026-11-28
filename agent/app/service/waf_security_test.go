@@ -142,18 +142,50 @@ func TestIngestLogsStreamsAndRemovesCollectingFile(t *testing.T) {
 	}
 }
 
-func TestIngestLogsRemovesCollectingFileOnDBFailure(t *testing.T) {
+func TestIngestLogsKeepsCollectingFileOnDBFailure(t *testing.T) {
 	setupIngestTestGlobals(t)
 	logPath := prepareIngestBuffer(t, `{"ip":"1.1.1.1","action":"deny","websiteName":"a.com"}`+"\n")
-	// 删掉日志表，强制 CreateInBatches 失败（旧实现在这里直接 return，留下 .collecting）。
+	// 删掉日志表，强制 CreateInBatches 失败。
 	if err := global.DB.Migrator().DropTable(&model.WAFLog{}); err != nil {
 		t.Fatalf("drop logs table: %v", err)
 	}
 
 	WAFService{}.IngestLogs()
 
+	// DB 写失败时整批必须保留，下一轮重试；删掉等于让这一分钟的攻击日志永久消失。
+	if _, err := os.Stat(logPath + ".collecting"); os.IsNotExist(err) {
+		t.Fatalf("DB 写失败时 .collecting 应保留以便重试")
+	}
+}
+
+func TestIngestLogsRetriesLeftoverCollecting(t *testing.T) {
+	setupIngestTestGlobals(t)
+	logPath := prepareIngestBuffer(t, `{"ip":"9.9.9.9","action":"deny","websiteName":"stale.com"}`+"\n")
+	// 模拟上一轮失败：主文件已轮转成 .collecting，主文件本身不存在。
+	if err := os.Rename(logPath, logPath+".collecting"); err != nil {
+		t.Fatalf("rename to collecting: %v", err)
+	}
+	// 本轮又有新事件写进主文件。
+	if err := os.WriteFile(logPath, []byte(`{"ip":"8.8.8.8","action":"deny","websiteName":"new.com"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write new buffer: %v", err)
+	}
+
+	WAFService{}.IngestLogs()
+
+	// 残留批次被优先消费，不能被新 rename 覆盖。
+	var stale int64
+	if err := global.DB.Model(&model.WAFLog{}).Where("ip = ?", "9.9.9.9").Count(&stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stale != 1 {
+		t.Fatalf("残留 .collecting 未被重试入库, got %d", stale)
+	}
 	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
-		t.Fatalf("DB 写失败时 .collecting 也必须被删除: %v", err)
+		t.Fatalf("成功入库后 .collecting 应被删除: %v", err)
+	}
+	// 主文件留待下一轮（本轮只消费残留批次），不能被静默丢弃。
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("本轮未消费的主文件应保留: %v", err)
 	}
 }
 
@@ -410,7 +442,17 @@ func TestValidateRuleMatchValueRejectsInvalid(t *testing.T) {
 	if err := svc.CreateRule(request.WAFRuleCreate{Name: "x", Scope: model.WAFScopeGlobal, MatchType: "ip", MatchValue: "not-an-ip", Action: "deny"}); err == nil {
 		t.Error("CreateRule 非法 ip 应失败")
 	}
-	if err := svc.UpdateRule(request.WAFRuleUpdate{ID: 1, Name: "x", MatchType: "cidr", MatchValue: "bad", Action: "deny"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+	// 存量规则（matchValue 合法）改成非法 cidr：必须返回校验错误。
+	// 注意 UpdateRule 现在先查库再校验，所以要先有条规则。
+	existing := model.WAFRule{
+		Name: "x", Scope: model.WAFScopeGlobal, Priority: 10,
+		MatchType: "ip", MatchValue: "1.2.3.4", MatchOp: "exact",
+		Action: model.WAFActionDeny, Enabled: true,
+	}
+	if err := global.DB.Create(&existing).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.UpdateRule(request.WAFRuleUpdate{ID: existing.ID, Name: "x", MatchType: "cidr", MatchValue: "bad", Action: "deny", Enabled: true}); err == nil || !strings.Contains(err.Error(), "invalid") {
 		t.Errorf("UpdateRule 非法 cidr 应返回明确校验错误, got %v", err)
 	}
 }
@@ -589,6 +631,8 @@ func TestValidateWAFRedirectURL(t *testing.T) {
 	invalid := []string{
 		"", "example.com", "//evil.test/x", "javascript:alert(1)",
 		"data:text/html,x", "https://a.test/\r\nX-Evil: 1", "/a b",
+		// 浏览器把 \ 规范化为 /，`/\evil.test/x` 等价于 `//evil.test/x`。
+		`/\evil.test/x`, `https://a.test/a\b`,
 	}
 	for _, target := range invalid {
 		if err := validateWAFRedirectURL(model.WAFActionRedirect, target); err == nil {
@@ -625,5 +669,38 @@ func TestCreateRuleRedirectRequiresValidTarget(t *testing.T) {
 	}
 	if rule.RedirectURL != "https://example.com/login" {
 		t.Fatalf("redirectUrl 未落库: %q", rule.RedirectURL)
+	}
+}
+
+// 存量规则的 matchValue 可能已不满足新校验（引用的 IP 组被删/改名、旧格式 CIDR）。
+// 这类规则只改备注或优先级时必须能保存，否则升级后连维护都做不了。
+func TestUpdateRuleAllowsEditingLegacyInvalidMatchValue(t *testing.T) {
+	setupWAFTestDB(t)
+	legacy := model.WAFRule{
+		Name: "legacy", Scope: model.WAFScopeGlobal, Priority: 10,
+		MatchType: "ip_group", MatchValue: "deleted-group", MatchOp: "exact",
+		Action: model.WAFActionDeny, Enabled: true,
+	}
+	if err := global.DB.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	// 匹配条件未变：允许改备注/优先级。
+	if err := svc.UpdateRule(request.WAFRuleUpdate{
+		ID: legacy.ID, Name: "legacy-renamed", Priority: 20,
+		MatchType: "ip_group", MatchValue: "deleted-group", MatchOp: "exact",
+		Action: model.WAFActionDeny, Enabled: true, Remark: "checked",
+	}); err != nil {
+		t.Fatalf("匹配条件未变时应允许编辑: %v", err)
+	}
+
+	// 改了 matchValue 且新值非法：必须拒绝。
+	if err := svc.UpdateRule(request.WAFRuleUpdate{
+		ID: legacy.ID, Name: "legacy-renamed", Priority: 20,
+		MatchType: "ip_group", MatchValue: "another-missing-group", MatchOp: "exact",
+		Action: model.WAFActionDeny, Enabled: true,
+	}); err == nil {
+		t.Fatal("改成不存在的 IP 组应被拒绝")
 	}
 }

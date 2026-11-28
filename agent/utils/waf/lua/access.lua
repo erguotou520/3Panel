@@ -140,10 +140,14 @@ local function redirect_to(cfg, target)
     if type(target) ~= "string" or target == "" then
         return deny(cfg)
     end
-    local has_ctl = target:find("[\r\n]") ~= nil
+    -- 控制字符（CR/LF/NUL/TAB 等）与反斜杠一律拒绝：
+    -- 浏览器会把 Location 里的 \ 规范化为 /，`/\evil.com` 等价于 `//evil.com`，
+    -- 变成协议相对地址（开放重定向）。异常时退回普通拦截页而不是放行。
+    local has_ctl = target:find("[%z\1-\31\127]") ~= nil
+    local has_backslash = target:find("\\", 1, true) ~= nil
     local is_abs = target:match("^[Hh][Tt][Tt][Pp][Ss]?://") ~= nil
     local is_path = target:sub(1, 1) == "/" and target:sub(1, 2) ~= "//"
-    if has_ctl or (not is_abs and not is_path) then
+    if has_ctl or has_backslash or (not is_abs and not is_path) then
         return deny(cfg)
     end
     ngx.status = 302
@@ -550,8 +554,16 @@ local function access_main()
             log_event("deny", "rules", "blacklist", res.rule, "hit blacklist rule", start_ms)
             if not inspect_only then return deny(site_cfg) end
         elseif res.action == "challenge" then
-            log_event("challenge", "rules", "blacklist", res.rule, "hit challenge rule", start_ms)
-            if not inspect_only then return challenge.respond() end
+            -- 已通过挑战的请求不再重复下发挑战页：规则层不看 cookie，若每次都
+            -- respond()，浏览器会「命中规则 → 挑战页 → reload → 再命中」无限循环，
+            -- 页面永远在闪。通过后继续走后续检测模块。
+            if challenge.passed() then
+                log_event("log", "rules", "blacklist", res.rule,
+                    "challenge rule hit (already passed)", start_ms)
+            else
+                log_event("challenge", "rules", "blacklist", res.rule, "hit challenge rule", start_ms)
+                if not inspect_only then return challenge.respond() end
+            end
         elseif res.action == "redirect" then
             local target = res.rule and res.rule.redirect_url or ""
             -- 日志 action 记为 deny：统计口径里它是「已拦截」，

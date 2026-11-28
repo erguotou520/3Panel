@@ -2969,9 +2969,6 @@ do
     check("filename 路径穿越仍拦", sem.inspect(join(mp('Content-Disposition: form-data; name="f"; filename="../../etc/passwd"', "x")), "/api/v1/upload") ~= nil)
 end
 
-print(string.format("\n%d passed, %d failed", pass, fail))
-os.remove(RULES_FILE)
-
 -- ==================== 2026-11-12 数据面缺陷回归（P3-5 / P3-6 / P2-1 / P2-11 / P3-2 / P3-3） ====================
 print("=== 2026-11-12 数据面缺陷回归 ===")
 
@@ -3284,6 +3281,86 @@ access_scenario("redirect 在 observe 模式不跳转", {
 end, function()
     return ngx.status == nil
 end)
+
+-- 反斜杠会被浏览器规范化为 /：`/\evil.test/x` 等价于 `//evil.test/x`（协议相对地址）。
+access_scenario("redirect 拒绝反斜杠形式", {global = {rules = {redirect_rule("/\\evil.test/x")}}}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == 403
+end)
+
+-- ==================== 2026-11-28 审查回归：challenge 与 CC ====================
+
+-- 标准 base64 的 '+' '/' 必须能通过 challenge 签名校验。
+-- 用固定签名直接验证：旧正则 [%w_%-] 会判为非法，表现为挑战页反复 reload。
+do
+    reset_state()
+    reset_modules()
+    local challenge = package.loaded["waf.challenge"]
+    T.vars.waf_challenge_secret = "test-secret"
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.host = "a.test"
+    T.vars.http_user_agent = "ua"
+    T.now = 1700000000
+    local real_b64 = ngx.encode_base64
+    ngx.encode_base64 = function() return "Ab+C/D+/=" end
+    T.vars.cookie_waf_challenge = "1700000000.Ab+C/D+/"
+    check("challenge 接受含 + / 的标准 base64 签名", challenge.passed() == true)
+    ngx.encode_base64 = real_b64
+end
+
+-- 规则动作为 challenge 时，已通过挑战的请求不能再下发挑战页，
+-- 否则浏览器「命中规则 → 挑战页 → reload → 再命中」无限循环。
+do
+    reset_state()
+    reset_modules()
+    write_rules({global = {rules = {{
+        id = 1, name = "ch", priority = 10, match_type = "ip", match_value = "1.2.3.4",
+        match_op = "exact", action = "challenge", enabled = true}}}})
+    T.vars.waf_rules_path = RULES_FILE
+    T.vars.waf_site_id = "1"
+    T.vars.waf_log_path = "/tmp/waf_test_events.log"
+    os.remove("/tmp/waf_test_events.log")
+    T.vars.waf_challenge_secret = "test-secret"
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/"
+    T.vars.request_uri = "/"
+    T.now = T.now + 10
+    local challenge = package.loaded["waf.challenge"]
+    pcall(function() challenge.respond() end)
+    local cookie = T.resp_headers and tostring(T.resp_headers["Set-Cookie"]):match("waf_challenge=([^;]+)")
+    -- 清掉签发挑战页留下的状态，模拟「带 cookie 的下一个请求」
+    ngx.status = nil
+    T.exited = nil
+    T.resp_headers = {}
+    T.vars.cookie_waf_challenge = cookie
+    local access = package.loaded["waf.access"]
+    run(function() access.run() end)
+    check("challenge 规则通过后不再重复下发挑战页", cookie ~= nil and T.exited == nil and ngx.status == nil)
+end
+
+-- 通过挑战的请求使用独立计数桶：不能把同 NAT 出口/IPv6 前缀下
+-- 未通过者（普通用户）的配额挤掉。
+do
+    reset_state()
+    reset_modules()
+    local cc = require("waf.cc")
+    T.vars.remote_addr = "5.6.7.8"
+    T.vars.uri = "/"
+    T.now = 1000
+    local conf = {limit = 3, window = 60, action = "deny"}
+    local relaxed_hit = false
+    for _ = 1, 3 do
+        if cc.check(conf, 10) ~= nil then relaxed_hit = true end
+    end
+    check("挑战通过者按 10 倍阈值放行", relaxed_hit == false)
+    check("挑战通过者不占用普通用户配额", cc.check(conf, 1) == nil)
+    check("普通桶第 2 次", cc.check(conf, 1) == nil)
+    check("普通桶第 3 次", cc.check(conf, 1) == nil)
+    check("普通桶仍按原阈值拦截", cc.check(conf, 1) == "deny")
+end
 
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.remove(RULES_FILE)

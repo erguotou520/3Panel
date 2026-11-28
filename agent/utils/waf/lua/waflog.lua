@@ -35,23 +35,40 @@ local function append_direct(line)
         ngx_log(ERR, "[waf] log queue unavailable and cannot open ", path, ": ", tostring(err))
         return false
     end
-    local ok, write_err = f:write(line, "\n")
-    f:close()
+    -- 无缓冲 + 一次写出「整行 + 换行」：让一条事件尽量只对应一次 write(2)。
+    -- 多 worker 并发 append 时，stdio 缓冲会把长行拆成多次写，可能把一行 JSON
+    -- 从中间截断；Go 侧按行解析时半行会被 json.Unmarshal 失败后丢弃。
+    f:setvbuf("no")
+    local ok, write_err = f:write(line .. "\n")
+    local close_ok, close_err = f:close()
     if not ok then
         ngx_log(ERR, "[waf] direct log append failed: ", tostring(write_err))
+        return false
+    end
+    -- close 会 flush 尾部数据，这里失败等于最后一条没落盘。
+    if not close_ok then
+        ngx_log(ERR, "[waf] direct log append close failed: ", tostring(close_err))
         return false
     end
     return true
 end
 
 -- 剩余空间低于 20% 时回收过期键（过期键不会主动释放，只会在写入时覆盖）。
+-- flush_expired 会持字典锁扫描上千键，用 add 做 2 秒一次的互斥，避免在
+-- 请求路径上反复全表扫描。
+local RECLAIM_KEY = "waf:log:reclaim"
+local RECLAIM_INTERVAL = 2
+
 local function maybe_reclaim(dict)
-    local free = dict.free_space and dict:free_space()
-    local capacity = dict.capacity and dict:capacity()
-    if free and capacity and capacity > 0 and free < capacity * 0.2 then
-        if dict.flush_expired then dict:flush_expired(1000) end
-        ngx_log(ERR, "[waf] log queue dict low free space: ", free, "/", capacity)
+    if not (dict.free_space and dict.capacity and dict.add) then return end
+    local free = dict:free_space()
+    local capacity = dict:capacity()
+    if not (free and capacity and capacity > 0 and free < capacity * 0.2) then
+        return
     end
+    if not dict:add(RECLAIM_KEY, true, RECLAIM_INTERVAL) then return end
+    if dict.flush_expired then dict:flush_expired(1000) end
+    ngx_log(ERR, "[waf] log queue dict low free space: " .. tostring(free) .. "/" .. tostring(capacity))
 end
 
 local schedule_flush

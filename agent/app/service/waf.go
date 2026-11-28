@@ -628,6 +628,11 @@ func validateWAFRedirectURL(action, target string) error {
 		if c == ' ' {
 			return fmt.Errorf("redirectUrl must not contain spaces")
 		}
+		// 浏览器会把 Location 里的 \ 规范化为 /，`/\evil.com` 等价于
+		// `//evil.com`（协议相对地址），构成开放重定向。
+		if c == '\\' {
+			return fmt.Errorf("redirectUrl must not contain backslashes")
+		}
 	}
 	lower := strings.ToLower(target)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
@@ -920,14 +925,21 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 }
 
 func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
-	if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
-		return err
-	}
 	var rule model.WAFRule
 	if err := global.DB.First(&rule, req.ID).Error; err != nil {
 		return err
 	}
 	original := rule
+	// 只在匹配条件真的被改动时才校验 matchValue。
+	//
+	// 否则存量规则（引用已删除/改名的 IP 组、旧格式的 1.2.3.4/24、旧 expr）
+	// 会连「只改备注或优先级」都保存不了 —— 必须先改成一个合法值才行，
+	// 这是升级后的兼容性回归。
+	if req.MatchType != original.MatchType || req.MatchValue != original.MatchValue {
+		if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
+			return err
+		}
+	}
 	// allow + 可伪造维度的存量规则：保持原组合时允许继续编辑其它字段，
 	// 只拒绝「改成 allow」或「改成可伪造维度」，避免升级后老规则无法维护。
 	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
@@ -1601,20 +1613,35 @@ func (w WAFService) IngestLogs() {
 		return
 	}
 	logPath := path.Join(wafutils.HostWAFDir(confDir), "waf_events.log")
-	if !fileOp.Stat(logPath) {
-		return
-	}
-	// 先改名再读取，避免读取与清空之间新写入的事件丢失
 	tmpPath := logPath + ".collecting"
-	if err := os.Rename(logPath, tmpPath); err != nil {
+	// 上一轮 DB 写失败会留下 .collecting。必须优先处理它：此时若直接把主文件
+	// rename 过来，会覆盖整批尚未入库的事件，等于把它们悄悄丢掉。
+	retrying := fileOp.Stat(tmpPath)
+	if retrying {
 		if global.LOG != nil {
-			global.LOG.Errorf("[waf] rotate log buffer failed: %v", err)
+			global.LOG.Warnf("[waf] retrying leftover %s from a previous failed ingest", tmpPath)
 		}
-		return
+	} else {
+		if !fileOp.Stat(logPath) {
+			return
+		}
+		// 先改名再读取，避免读取与清空之间新写入的事件丢失
+		if err := os.Rename(logPath, tmpPath); err != nil {
+			if global.LOG != nil {
+				global.LOG.Errorf("[waf] rotate log buffer failed: %v", err)
+			}
+			return
+		}
 	}
-	// 覆盖所有返回路径：DB 写失败、解析超限、文件打不开……都不能把
-	// .collecting 留在原地 —— 下一轮 rename 会直接覆盖它，等于把整批事件悄悄丢掉。
-	defer func() { _ = os.Remove(tmpPath) }()
+	// 只有成功入库（或文件为空）才删除；DB 写失败时保留 .collecting 供下一轮
+	// 重试。代价是部分成功的批次可能产生少量重复审计记录，但比整批攻击日志
+	// 永久消失要好。
+	ingested := false
+	defer func() {
+		if ingested {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	f, err := os.Open(tmpPath)
 	if err != nil {
@@ -1694,13 +1721,14 @@ func (w WAFService) IngestLogs() {
 	if len(logs) > 0 {
 		if err := global.DB.CreateInBatches(logs, 100).Error; err != nil {
 			if global.LOG != nil {
-				global.LOG.Errorf("[waf] ingest logs failed: %v", err)
+				global.LOG.Errorf("[waf] ingest logs failed (batch kept for retry): %v", err)
 			}
-			return // defer 删除 tmpPath
+			return // 保留 .collecting，下一轮优先重试
 		}
 		w.pushWebhooks(logs)
 		w.pushReports(logs)
 	}
+	ingested = true
 }
 
 // enrichWAFWebsiteNames 按 websiteId 批量回查站点主域名，填充数据面未写入的 WebsiteName。
