@@ -571,3 +571,59 @@ func TestMarkFalsePositiveRejectsEmptyPath(t *testing.T) {
 		t.Fatal("操作失败时不应把日志标注为已处理")
 	}
 }
+
+// redirect 动作的目标地址会原样写进 Location 响应头，必须只接受 http(s)
+// 绝对地址或站内路径，并拒绝控制字符。
+func TestValidateWAFRedirectURL(t *testing.T) {
+	valid := []string{
+		"https://example.com/a?b=1",
+		"http://example.com",
+		"/notice",
+		"/a/b?c=d",
+	}
+	for _, target := range valid {
+		if err := validateWAFRedirectURL(model.WAFActionRedirect, target); err != nil {
+			t.Errorf("合法目标 %q 被拒: %v", target, err)
+		}
+	}
+	invalid := []string{
+		"", "example.com", "//evil.test/x", "javascript:alert(1)",
+		"data:text/html,x", "https://a.test/\r\nX-Evil: 1", "/a b",
+	}
+	for _, target := range invalid {
+		if err := validateWAFRedirectURL(model.WAFActionRedirect, target); err == nil {
+			t.Errorf("非法目标 %q 应被拒绝", target)
+		}
+	}
+	// 非 redirect 动作忽略该字段，避免历史残留值导致规则无法保存。
+	if err := validateWAFRedirectURL(model.WAFActionDeny, "javascript:alert(1)"); err != nil {
+		t.Errorf("非 redirect 动作不应校验 redirectUrl: %v", err)
+	}
+}
+
+func TestCreateRuleRedirectRequiresValidTarget(t *testing.T) {
+	setupWAFTestDB(t)
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+
+	if err := svc.CreateRule(request.WAFRuleCreate{
+		Name: "no-target", Scope: model.WAFScopeGlobal, MatchType: "path",
+		MatchValue: "/go", MatchOp: "exact", Action: model.WAFActionRedirect,
+	}); err == nil {
+		t.Fatal("redirect 规则缺 redirectUrl 应被拒绝")
+	}
+
+	if err := svc.CreateRule(request.WAFRuleCreate{
+		Name: "to-login", Scope: model.WAFScopeGlobal, MatchType: "path",
+		MatchValue: "/go", MatchOp: "exact", Action: model.WAFActionRedirect,
+		RedirectURL: "https://example.com/login",
+	}); err != nil {
+		t.Fatalf("合法 redirect 规则应能创建: %v", err)
+	}
+	var rule model.WAFRule
+	if err := global.DB.First(&rule).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rule.RedirectURL != "https://example.com/login" {
+		t.Fatalf("redirectUrl 未落库: %q", rule.RedirectURL)
+	}
+}

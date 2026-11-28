@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -598,6 +599,50 @@ func validateAllowMatchType(action, matchType string) error {
 // wafExprMaxLen 与数据面 expr.lua 的 _M.eval 长度上限保持一致。
 const wafExprMaxLen = 1024
 
+// validateWAFRedirectURL 校验 redirect 动作的目标地址。
+//
+// 数据面会把它原样写进 Location 响应头，因此：
+//   - 只允许 http(s) 绝对地址或以单个 / 开头的站内路径；
+//   - 拒绝 CR/LF 与控制字符（否则可构造响应头注入）；
+//   - 拒绝 javascript:/data: 等浏览器可执行协议 —— 这类目标等于把 WAF
+//     拦截页变成 XSS 跳板。
+//
+// 长度上限与 DTO 的 max=2048 一致。
+func validateWAFRedirectURL(action, target string) error {
+	if action != model.WAFActionRedirect {
+		// 非 redirect 动作忽略该字段，不因历史残留值报错。
+		return nil
+	}
+	if target == "" {
+		return fmt.Errorf("redirect rule requires redirectUrl")
+	}
+	if len(target) > 2048 {
+		return fmt.Errorf("redirectUrl too long (%d > 2048)", len(target))
+	}
+	for i := 0; i < len(target); i++ {
+		c := target[i]
+		// 允许可见 ASCII 与 UTF-8 多字节（>= 0x80）；拦截控制字符与空格。
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("redirectUrl contains control characters")
+		}
+		if c == ' ' {
+			return fmt.Errorf("redirectUrl must not contain spaces")
+		}
+	}
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if _, err := url.Parse(target); err != nil {
+			return fmt.Errorf("redirectUrl is not a valid URL: %w", err)
+		}
+		return nil
+	}
+	// 站内相对路径：必须以 / 开头，且不能是 //host（协议相对地址）。
+	if strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") {
+		return nil
+	}
+	return fmt.Errorf("redirectUrl must be an http(s) URL or a path starting with a single /")
+}
+
 // validateWAFExpr 做 expr 的基础校验：长度、字符、括号/引号平衡。
 //
 // 字符集刻意对齐数据面 expr.lua 的 tokenize()：Lua 对集合外的字符会直接
@@ -843,6 +888,9 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
 		return err
 	}
+	if err := validateWAFRedirectURL(req.Action, req.RedirectURL); err != nil {
+		return err
+	}
 	if req.Scope == model.WAFScopeSite && req.WebsiteID == 0 {
 		return fmt.Errorf("site rule requires websiteId")
 	}
@@ -858,6 +906,7 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 		ExpiresAt: expiresAt, Enabled: true,
 		Source: source, Remark: req.Remark,
 		KeepInspecting: req.KeepInspecting,
+		RedirectURL:    req.RedirectURL,
 	}
 	if err := global.DB.Create(&rule).Error; err != nil {
 		return err
@@ -886,12 +935,16 @@ func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
 			return err
 		}
 	}
+	if err := validateWAFRedirectURL(req.Action, req.RedirectURL); err != nil {
+		return err
+	}
 	rule.Name = req.Name
 	rule.Priority = req.Priority
 	rule.MatchType = req.MatchType
 	rule.MatchValue = req.MatchValue
 	rule.MatchOp = req.MatchOp
 	rule.Action = req.Action
+	rule.RedirectURL = req.RedirectURL
 	rule.Enabled = req.Enabled
 	rule.Remark = req.Remark
 	rule.KeepInspecting = req.KeepInspecting

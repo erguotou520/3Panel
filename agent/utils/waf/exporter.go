@@ -79,6 +79,8 @@ type ruleDTO struct {
 	ExpiresAt  *time.Time `json:"expires_at"`
 	// KeepInspecting：白名单「加白时仍检测」。仅 action=allow 时被 Lua 读取。
 	KeepInspecting bool `json:"keep_inspecting"`
+	// RedirectURL：仅 action=redirect 时被 Lua 读取，写进 Location。
+	RedirectURL string `json:"redirect_url,omitempty"`
 }
 
 type ccDTO struct {
@@ -302,7 +304,7 @@ func ExportRules(rules []model.WAFRule, ccConfigs []model.WAFCCConfig, options [
 			ID: r.ID, Name: r.Name, Priority: r.Priority,
 			MatchType: r.MatchType, MatchValue: r.MatchValue, MatchOp: r.MatchOp,
 			Action: r.Action, Enabled: r.Enabled, ExpiresAt: r.ExpiresAt,
-			KeepInspecting: r.KeepInspecting,
+			KeepInspecting: r.KeepInspecting, RedirectURL: r.RedirectURL,
 		}
 		if r.Scope == model.WAFScopeSite && r.WebsiteID != 0 {
 			key := fmt.Sprintf("%d", r.WebsiteID)

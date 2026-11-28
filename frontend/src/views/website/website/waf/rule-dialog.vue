@@ -72,10 +72,21 @@
                     <el-radio value="deny">deny</el-radio>
                     <el-radio value="allow">allow</el-radio>
                     <el-radio value="log">log</el-radio>
-                    <!-- DTO 已支持 challenge；不加 redirect（后端/数据面未实现）。
-                         与 CC 动作下拉一致，沿用英文原值作为标签。 -->
+                    <!-- 与 CC 动作下拉一致，沿用英文原值作为标签。 -->
                     <el-radio value="challenge">challenge</el-radio>
+                    <el-radio value="redirect">redirect</el-radio>
                 </el-radio-group>
+            </el-form-item>
+            <!-- redirect 动作必须有目标地址：数据面把它原样写进 Location，
+                 后端也只接受 http(s) 绝对地址或单个 / 开头的站内路径。 -->
+            <el-form-item
+                v-if="form.action === 'redirect'"
+                :label="$t('website.wafRedirectUrl')"
+                prop="redirectUrl"
+                :rules="redirectRules"
+            >
+                <el-input v-model="form.redirectUrl" placeholder="https://example.com/login" />
+                <div class="text-xs text-gray-400 mt-1">{{ $t('website.wafRedirectUrlTip') }}</div>
             </el-form-item>
 
             <!-- 「加白时仍检测」只在白名单下有意义：黑名单本来就是拦。
@@ -145,11 +156,26 @@ const form = reactive<any>({
     priority: 100,
     enabled: true,
     keepInspecting: false,
+    redirectUrl: '',
     remark: '',
 });
 const rules = reactive({
     required: [{ required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' }],
 });
+
+// 前端只做与后端一致的形态校验：http(s) 绝对地址，或单个 / 开头的站内路径。
+// 真正的安全校验在后端 validateWAFRedirectURL，这里是为了避免白填一遍再被拒。
+const redirectRules = [
+    { required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' },
+    {
+        validator: (_rule: any, value: string, callback: any) => {
+            if (!value) return callback();
+            const ok = /^https?:\/\/.+/i.test(value) || (value.startsWith('/') && !value.startsWith('//'));
+            return ok ? callback() : callback(new Error(i18n.global.t('website.wafRedirectUrlInvalid')));
+        },
+        trigger: 'blur',
+    },
+];
 
 // 当前站点可见的 IP 组。传进来而不是抽屉自己拉 ——
 // 打开抽屉时父组件已经加载过，避免每次开抽屉都多一次请求。
@@ -203,6 +229,7 @@ const acceptParams = (params: { websiteId: number; rule: any; ipGroups?: any[] }
         priority: params.rule?.priority || 100,
         enabled: params.rule?.enabled ?? true,
         keepInspecting: params.rule?.keepInspecting ?? false,
+        redirectUrl: params.rule?.redirectUrl || '',
         // 后端 update 无条件写 rule.Remark = req.Remark，不回填会把原备注抹掉。
         remark: params.rule?.remark || '',
     });
@@ -220,6 +247,10 @@ const onSubmit = () => {
         // 否则数据库里会留下"deny + keepInspecting"这种无意义的组合。
         if (form.action !== 'allow') {
             form.keepInspecting = false;
+        }
+        // redirectUrl 只对 redirect 有意义；切换动作时清掉，避免旧目标残留在库里。
+        if (form.action !== 'redirect') {
+            form.redirectUrl = '';
         }
         if (isEdit.value) {
             await updateWAFRule(form);

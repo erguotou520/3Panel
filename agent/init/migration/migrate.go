@@ -119,6 +119,7 @@ func agentDBMigrations() []*gormigrate.Migration {
 		migrations.AddWAFOptionModeAndPage,
 		migrations.AddWAFProtectionLevels,
 		migrations.AddWAFIPGroups,
+		migrations.AddWAFRuleRedirect,
 	}
 }
 

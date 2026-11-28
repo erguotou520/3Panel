@@ -127,6 +127,30 @@ local function deny(cfg, attack_type, rule, detail)
     return render_block_page(cfg and cfg.blockPage, "403 Forbidden", "Blocked by 3panel WAF")
 end
 
+-- redirect 动作：命中后 302 到规则配置的目标地址。
+--
+-- 目标在服务端保存时已校验（http(s) 绝对地址或单个 / 开头的站内路径），
+-- 但 rules.json 是磁盘文件：这里再兜一层，拒绝 CR/LF（响应头注入）与
+-- 协议相对地址 //host，异常时退回普通拦截页而不是放行。
+-- observe 模式只记日志、不跳转，与 deny 的语义保持一致。
+local function redirect_to(cfg, target)
+    if cfg and cfg.mode == "observe" then
+        return
+    end
+    if type(target) ~= "string" or target == "" then
+        return deny(cfg)
+    end
+    local has_ctl = target:find("[\r\n]") ~= nil
+    local is_abs = target:match("^[Hh][Tt][Tt][Pp][Ss]?://") ~= nil
+    local is_path = target:sub(1, 1) == "/" and target:sub(1, 2) ~= "//"
+    if has_ctl or (not is_abs and not is_path) then
+        return deny(cfg)
+    end
+    ngx.status = 302
+    ngx.header.location = target
+    return ngx_exit(302)
+end
+
 local function log_event(action, layer, attack_type, rule, detail, start_ms, body)
     -- emit 只写共享内存队列，不涉及 IO；这里不再 pcall（见文件头说明）。
     local now_ms = ngx.now() * 1000
@@ -528,6 +552,13 @@ local function access_main()
         elseif res.action == "challenge" then
             log_event("challenge", "rules", "blacklist", res.rule, "hit challenge rule", start_ms)
             if not inspect_only then return challenge.respond() end
+        elseif res.action == "redirect" then
+            local target = res.rule and res.rule.redirect_url or ""
+            -- 日志 action 记为 deny：统计口径里它是「已拦截」，
+            -- 具体处置方式写进 detail，避免新增口径导致旧统计失真。
+            log_event("deny", "rules", "blacklist", res.rule,
+                "redirect to " .. tostring(target), start_ms)
+            if not inspect_only then return redirect_to(site_cfg, target) end
         elseif res.action == "log" then
             log_event("log", "rules", "blacklist", res.rule, "hit monitor rule", start_ms)
             -- 仅记录，不拦截

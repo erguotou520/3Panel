@@ -10,24 +10,28 @@ const (
 	WAFActionDeny      = "deny"
 	WAFActionLog       = "log"
 	WAFActionChallenge = "challenge"
+	WAFActionRedirect  = "redirect"
 )
 
 // WAFRule 名单规则（黑/白名单），scope=global 全局生效，scope=site 仅对关联站点生效
 type WAFRule struct {
 	BaseModel
-	Name       string     `gorm:"varchar(128);not null" json:"name"`
-	Scope      string     `gorm:"varchar(16);not null;default:global" json:"scope"`
-	WebsiteID  uint       `json:"websiteId"`
-	Priority   int        `gorm:"default:100" json:"priority"`
-	MatchType  string     `gorm:"varchar(32);not null" json:"matchType"`
-	MatchValue string     `gorm:"type:text;not null" json:"matchValue"`
-	MatchOp    string     `gorm:"varchar(16);default:exact" json:"matchOp"`
-	Action     string     `gorm:"varchar(16);not null" json:"action"`
-	TTL        int        `json:"ttl"`
-	ExpiresAt  *time.Time `json:"expiresAt"`
-	Enabled    bool       `gorm:"default:true" json:"enabled"`
-	Source     string     `gorm:"varchar(32);default:manual" json:"source"`
-	Remark     string     `json:"remark"`
+	Name       string `gorm:"varchar(128);not null" json:"name"`
+	Scope      string `gorm:"varchar(16);not null;default:global" json:"scope"`
+	WebsiteID  uint   `json:"websiteId"`
+	Priority   int    `gorm:"default:100" json:"priority"`
+	MatchType  string `gorm:"varchar(32);not null" json:"matchType"`
+	MatchValue string `gorm:"type:text;not null" json:"matchValue"`
+	MatchOp    string `gorm:"varchar(16);default:exact" json:"matchOp"`
+	Action     string `gorm:"varchar(16);not null" json:"action"`
+	// RedirectURL 仅 action=redirect 时使用：命中后返回 302 与 Location。
+	// 只接受 http(s) 绝对地址或以 / 开头的站内路径（写入前校验）。
+	RedirectURL string     `gorm:"type:text" json:"redirectUrl"`
+	TTL         int        `json:"ttl"`
+	ExpiresAt   *time.Time `json:"expiresAt"`
+	Enabled     bool       `gorm:"default:true" json:"enabled"`
+	Source      string     `gorm:"varchar(32);default:manual" json:"source"`
+	Remark      string     `json:"remark"`
 	// KeepInspecting 是白名单的「加白时仍检测」开关，仅对 action=allow 有意义。
 	//
 	// 默认 false：白名单命中即彻底放行，这是绝大多数场景想要的语义

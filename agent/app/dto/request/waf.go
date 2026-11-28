@@ -7,16 +7,17 @@ type WAFRuleSearch struct {
 }
 
 type WAFRuleCreate struct {
-	Name       string `json:"name" validate:"required"`
-	Scope      string `json:"scope" validate:"required,oneof=global site"`
-	WebsiteID  uint   `json:"websiteId"`
-	Priority   int    `json:"priority"`
-	MatchType  string `json:"matchType" validate:"required,oneof=ip cidr ip_group geo path ua referer header cookie method expr"`
-	MatchValue string `json:"matchValue" validate:"required"`
-	MatchOp    string `json:"matchOp" validate:"omitempty,oneof=exact contains prefix suffix wildcard regex not_exact not_contains not_prefix not_suffix not_wildcard not_regex"`
-	Action     string `json:"action" validate:"required,oneof=allow deny challenge log"`
-	TTL        int    `json:"ttl"`
-	Remark     string `json:"remark"`
+	Name        string `json:"name" validate:"required"`
+	Scope       string `json:"scope" validate:"required,oneof=global site"`
+	WebsiteID   uint   `json:"websiteId"`
+	Priority    int    `json:"priority"`
+	MatchType   string `json:"matchType" validate:"required,oneof=ip cidr ip_group geo path ua referer header cookie method expr"`
+	MatchValue  string `json:"matchValue" validate:"required"`
+	MatchOp     string `json:"matchOp" validate:"omitempty,oneof=exact contains prefix suffix wildcard regex not_exact not_contains not_prefix not_suffix not_wildcard not_regex"`
+	Action      string `json:"action" validate:"required,oneof=allow deny challenge log redirect"`
+	RedirectURL string `json:"redirectUrl" validate:"omitempty,max=2048"`
+	TTL         int    `json:"ttl"`
+	Remark      string `json:"remark"`
 	// KeepInspecting：白名单「加白时仍检测」，仅 action=allow 时生效。
 	KeepInspecting bool `json:"keepInspecting"`
 }
@@ -28,7 +29,8 @@ type WAFRuleUpdate struct {
 	MatchType      string `json:"matchType" validate:"required,oneof=ip cidr ip_group geo path ua referer header cookie method expr"`
 	MatchValue     string `json:"matchValue" validate:"required"`
 	MatchOp        string `json:"matchOp" validate:"omitempty,oneof=exact contains prefix suffix wildcard regex not_exact not_contains not_prefix not_suffix not_wildcard not_regex"`
-	Action         string `json:"action" validate:"required,oneof=allow deny challenge log"`
+	Action         string `json:"action" validate:"required,oneof=allow deny challenge log redirect"`
+	RedirectURL    string `json:"redirectUrl" validate:"omitempty,max=2048"`
 	TTL            int    `json:"ttl"`
 	Enabled        bool   `json:"enabled"`
 	Remark         string `json:"remark"`

@@ -3230,6 +3230,61 @@ do
     check("F4 规则文件不存在时正常放行", ngx.status == nil)
 end
 
+-- ==================== 2026-11-28 第五轮：redirect 动作 ====================
+
+local function redirect_rule(target)
+    return {id = 7, name = "to-login", priority = 10, match_type = "path",
+            match_value = "/go", match_op = "exact", action = "redirect",
+            enabled = true, redirect_url = target}
+end
+
+access_scenario("redirect 命中返回 302", {global = {rules = {redirect_rule("https://example.com/login")}}}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == 302 and T.exited == 302
+        and T.resp_headers and T.resp_headers.location == "https://example.com/login"
+end)
+
+access_scenario("redirect 支持站内路径", {global = {rules = {redirect_rule("/notice")}}}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == 302 and T.resp_headers and T.resp_headers.location == "/notice"
+end)
+
+-- rules.json 是磁盘文件，被篡改后可能写入 CR/LF（响应头注入）或协议相对地址。
+-- 数据面必须拒绝并退回拦截页，而不是把原值写进 Location。
+access_scenario("redirect 目标含 CRLF 时退回 403", {global = {rules = {redirect_rule("https://a.test/\r\nX-Evil: 1")}}}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == 403
+end)
+
+access_scenario("redirect 拒绝协议相对地址 //host", {global = {rules = {redirect_rule("//evil.test/x")}}}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == 403
+end)
+
+-- observe 模式只记日志：不跳转，也不拦截。
+access_scenario("redirect 在 observe 模式不跳转", {
+    global = {rules = {}},
+    sites = {["1"] = {enabled = true, mode = "observe", rules = {redirect_rule("https://example.com/login")}}},
+}, function()
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.uri = "/go"
+    T.vars.request_uri = "/go"
+end, function()
+    return ngx.status == nil
+end)
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.remove(RULES_FILE)
 if fail > 0 then os.exit(1) end

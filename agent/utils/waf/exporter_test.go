@@ -302,3 +302,35 @@ func keysOf(m map[string]ruleDTO) []string {
 	}
 	return out
 }
+
+// redirect 规则必须把目标地址导出到 rules.json，否则数据面拿不到 Location。
+func TestExportRulesCarriesRedirectURL(t *testing.T) {
+	dir := t.TempDir()
+	rules := []model.WAFRule{
+		{
+			BaseModel: model.BaseModel{ID: 1}, Name: "to-login",
+			Scope: model.WAFScopeGlobal, Priority: 10,
+			MatchType: "path", MatchValue: "/go", MatchOp: "exact",
+			Action: model.WAFActionRedirect, RedirectURL: "https://example.com/login",
+			Enabled: true,
+		},
+	}
+	if err := ExportRules(rules, nil, nil, map[uint]bool{}, dir, true); err != nil {
+		t.Fatalf("ExportRules: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(HostWAFDir(dir), "rules.json"))
+	if err != nil {
+		t.Fatalf("read rules.json: %v", err)
+	}
+	var got exportedRules
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	compiled, ok := got.Global.Compiled.Path["/go"]
+	if !ok {
+		t.Fatalf("exact path 规则应进入 compiled 表: %s", string(raw))
+	}
+	if compiled.RedirectURL != "https://example.com/login" {
+		t.Fatalf("compiled redirect_url = %q", compiled.RedirectURL)
+	}
+}

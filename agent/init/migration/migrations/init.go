@@ -1927,6 +1927,15 @@ var AddWAFIPGroups = &gormigrate.Migration{
 	},
 }
 
+// AddWAFRuleRedirect 为规则表补 redirect_url 列（action=redirect 的目标地址）。
+// AutoMigrate 走 ALTER TABLE ADD COLUMN，存量规则该列为空字符串，行为不变。
+var AddWAFRuleRedirect = &gormigrate.Migration{
+	ID: "20261128-add-waf-rule-redirect",
+	Migrate: func(tx *gorm.DB) error {
+		return tx.AutoMigrate(&model.WAFRule{})
+	},
+}
+
 var AddFirewallRuleTable = &gormigrate.Migration{
 	ID: "20260819-add-firewall-v2-tables",
 	Migrate: func(tx *gorm.DB) error {
