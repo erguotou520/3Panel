@@ -9,6 +9,9 @@ local CHALLENGE_COOKIE = "waf_challenge"
 -- 即使 cookie 被脚本复用，暴露面也有限。
 local COOKIE_TTL = 900
 
+-- 缺密钥时每个请求都打 ERR 会在攻击高峰写爆 error_log，60 秒最多一条。
+local last_secret_error = 0
+
 -- 签名载荷包含 host：同一 OpenResty 上的多个站点不再共用一张通行证。
 -- 绑定 host 后历史 cookie 会失效一次，浏览器重新挑战即可，无需人工干预。
 local function challenge_payload(expires)
@@ -38,8 +41,22 @@ function _M.passed()
 end
 
 function _M.respond()
+    local secret = ngx.var.waf_challenge_secret
+    if not secret or secret == "" then
+        -- passed() 对空 secret 恒返回 false：签发一张永远验不过的 cookie，
+        -- 浏览器会「挑战页 → reload → 再挑战」无限循环。直接 fail-closed
+        -- 并留下明确日志，提示运维检查 nginx 里的 $waf_challenge_secret。
+        local now = ngx.now()
+        if now - last_secret_error >= 60 then
+            last_secret_error = now
+            ngx.log(ngx.ERR, "[waf] challenge secret is empty; refusing to issue an unusable challenge cookie")
+        end
+        ngx.status = 503
+        ngx.header.content_type = "text/html; charset=utf-8"
+        ngx.say('<h1>WAF challenge unavailable</h1>')
+        return ngx.exit(503)
+    end
     local expires = tostring(ngx.time() + COOKIE_TTL)
-    local secret = ngx.var.waf_challenge_secret or ""
     local payload = challenge_payload(expires)
     local signature = ngx.encode_base64(ngx.hmac_sha1(secret, payload), true):gsub("=+$", "")
     local token = expires .. "." .. signature

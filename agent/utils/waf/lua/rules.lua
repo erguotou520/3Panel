@@ -17,7 +17,23 @@ local state_cache = {}
 -- 文件不存在视为「尚未导出」（正常状态），不置错。
 -- 只有「没有可用快照 + 确实存在故障」时才 fail-closed，避免一次坏的导出
 -- 把整站打挂；有旧快照时继续用旧快照。
-local load_failure = nil
+--
+-- 状态必须发布到共享字典：periodic_refresh 只有抢到锁的 worker 会读文件并
+-- 更新状态，若它是 per-worker 局部变量，其余 worker 在「首次导出失败 /
+-- 文件损坏且无快照」时仍会静默放行，fail-closed 只对 1/N 个 worker 生效。
+local FAILURE_KEY = "waf:rules:load_failure"
+local load_failure = nil -- 共享字典不可用时的本机回退
+
+local function publish_failure(value)
+    load_failure = value
+    local dict = ngx.shared.waf_dict
+    if not dict then return end
+    if value == nil then
+        dict:delete(FAILURE_KEY)
+    else
+        dict:set(FAILURE_KEY, value)
+    end
+end
 
 -- 名单文件格式：
 -- {
@@ -47,10 +63,10 @@ local function refresh_rules(premature, path, content_key, lock_key)
         if not_found then
             -- 文件不存在 = 尚未导出，是正常态。必须清掉之前可能残留的
             -- unreadable/corrupt 标记，否则「先权限错误、后删除文件重导出」
-            -- 这种修复流程会让该 worker 永久 503。
-            load_failure = nil
+            -- 这种修复流程会让所有 worker 永久 503。
+            publish_failure(nil)
         else
-            load_failure = "unreadable"
+            publish_failure("unreadable")
             ngx.log(ngx.ERR, "[waf] cannot read rules file ", path, ": ", tostring(open_err),
                 " — failing closed until it becomes readable")
         end
@@ -59,14 +75,14 @@ local function refresh_rules(premature, path, content_key, lock_key)
     local content = f:read("*a")
     f:close()
     if install_raw(content) then
-        load_failure = nil
+        publish_failure(nil)
         ngx.shared.waf_dict:set(content_key, content)
     elseif cache.data then
         -- 已有可用快照：继续用旧快照。一次坏的导出不该让整站 503。
         ngx.log(ngx.ERR, "[waf] rules file ", path,
             " is not valid JSON — keeping the last good snapshot")
     else
-        load_failure = "corrupt"
+        publish_failure("corrupt")
         ngx.log(ngx.ERR, "[waf] rules file ", path,
             " is not valid JSON and no snapshot is available — failing closed")
     end
@@ -136,7 +152,15 @@ local function load_rules()
 end
 
 -- 供 entry/access 判断是否要 fail-closed：返回 nil / "unreadable" / "corrupt"。
+-- 优先读共享字典，保证所有 worker 看到同一个故障结论。
 function _M.load_failure()
+    local dict = ngx.shared.waf_dict
+    if dict then
+        -- 共享键存在即故障，不存在即已恢复。不再回退本 worker 的本地值：
+        -- 故障修复后只有抢到锁的 worker 会清本地标记，未抢锁的 worker
+        -- 若读陈旧本地值会继续 503，误伤正常流量。
+        return dict:get(FAILURE_KEY)
+    end
     return load_failure
 end
 
@@ -529,9 +553,13 @@ function _M.site_enabled()
     return state.site == nil or state.site.enabled ~= false
 end
 
--- 在单层名单内评估：命中 allow 立即返回；deny 类命中按 priority 取最小（数值越小越优先）
+-- 在单层名单内评估：命中 allow 立即返回；拦截类命中按 priority 取最小
+--（数值越小越优先）。log 只做监控，单独收集，绝不参与拦截优先级 ——
+-- 否则同层一条 priority 更小的 log 会把 deny/challenge/redirect 整条吞掉，
+-- 变成"保存成功但永不拦截"（层间已在 check() 修过，这里补层内）。
 local function eval_list(list, dims)
     local deny_hit = nil
+    local log_hit = nil
     -- 「加白仍检测」的白名单：命中后不终止请求，而是把"继续检测"的决定
     -- 交回调用方（access.lua），由它放行但继续跑后续检测链、只记日志不拦截。
     -- 没有这一路时，用户点了误报反馈就等于让这段攻击彻底"看不见"了。
@@ -550,6 +578,10 @@ local function eval_list(list, dims)
                     else
                         return {hit = true, action = "allow", rule = rule}
                     end
+                elseif rule.action == "log" then
+                    if not log_hit or (rule.priority or 100) < (log_hit.rule.priority or 100) then
+                        log_hit = {hit = true, action = "log", rule = rule}
+                    end
                 elseif not deny_hit or (rule.priority or 100) < (deny_hit.rule.priority or 100) then
                     deny_hit = {hit = true, action = rule.action, rule = rule}
                 end
@@ -567,7 +599,9 @@ local function eval_list(list, dims)
         inspect_hit.deny_hit = deny_hit
         return inspect_hit
     end
-    return deny_hit
+    -- 有明确拦截动作时优先返回；log 只作监控，不能被它顶掉。
+    if deny_hit then return deny_hit end
+    return log_hit
 end
 
 local function prefer_result(current, rule)
@@ -575,6 +609,10 @@ local function prefer_result(current, rule)
     local candidate = {hit = true, action = rule.action, rule = rule}
     if not current or candidate.action == "allow" then return candidate end
     if current.action == "allow" then return current end
+    -- 拦截类动作恒优先于 log（仅监控），否则 compiled 快表里的 log 规则
+    -- 会按 priority 把同维度的 deny/challenge/redirect 吞掉。
+    if current.action == "log" and candidate.action ~= "log" then return candidate end
+    if candidate.action == "log" and current.action ~= "log" then return current end
     if (rule.priority or 100) < (current.rule.priority or 100) then return candidate end
     return current
 end
@@ -621,6 +659,9 @@ local function eval_layer(compiled, list, dims)
     if slow and slow.action == "allow" then return slow end
     if not fast then return slow end
     if not slow then return fast end
+    -- 快表与慢表合并时同样不能让 log 顶掉拦截动作。
+    if fast.action == "log" and slow.action ~= "log" then return slow end
+    if slow.action == "log" and fast.action ~= "log" then return fast end
     return (fast.rule.priority or 100) <= (slow.rule.priority or 100) and fast or slow
 end
 

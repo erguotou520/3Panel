@@ -31,6 +31,8 @@ func TestCSVCellFormulaInjection(t *testing.T) {
 		{"-1", "-1", `"'-1"`},
 		{"tab prefix", "\t=1+1", "\"'\t=1+1\""},
 		{"CR prefix", "\r=1+1", "\"'\r=1+1\""},
+		{"leading space", "  =cmd", `"'  =cmd"`},
+		{"leading tab", "\t@SUM(1)", "\"'\t@SUM(1)\""},
 		{"normal value", "hello world", `"hello world"`},
 		{"empty", "", `""`},
 		{"contains quotes", `a"b`, `"a""b"`},
@@ -213,8 +215,25 @@ func TestIngestLogsBoundsOversizeFile(t *testing.T) {
 	if count == 0 {
 		t.Fatal("超限时应安全入库部分批次，而不是全部丢弃")
 	}
-	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
-		t.Fatalf("超限时 .collecting 也必须被删除: %v", err)
+	// 达到上限后剩余行必须写回 .collecting 供下一轮继续，不能被永久丢弃。
+	remain, err := os.ReadFile(logPath + ".collecting")
+	if err != nil {
+		t.Fatalf("超限时应保留剩余日志: %v", err)
+	}
+	if len(remain) == 0 || len(remain) >= b.Len() {
+		t.Fatalf("剩余日志长度不合理: %d (原始 %d)", len(remain), b.Len())
+	}
+	// 反复执行直到没有残片：验证剩余会逐步消费完，不会死循环或丢数据。
+	for i := 0; i < 100; i++ {
+		WAFService{}.IngestLogs()
+		if _, statErr := os.Stat(logPath + ".collecting"); os.IsNotExist(statErr) {
+			break
+		}
+	}
+	var total int64
+	global.DB.Model(&model.WAFLog{}).Count(&total)
+	if total != 50 {
+		t.Fatalf("剩余日志应全部入库, got %d / 50", total)
 	}
 }
 
@@ -224,7 +243,7 @@ func TestIngestLogsRejectsOverlongLine(t *testing.T) {
 	wafIngestMaxLineSize = 64
 	t.Cleanup(func() { wafIngestMaxLineSize = oldLine })
 
-	// 单行远超 scanner.Buffer 上限：bufio.Scanner 返回 ErrTooLong，不能 panic 或 OOM。
+	// 单行远超上限：丢弃这一行且不能写回（否则下一轮会无限重试同一行）。
 	longLine := `{"detail":"` + strings.Repeat("A", 4096) + `"}` + "\n"
 	logPath := prepareIngestBuffer(t, longLine)
 
@@ -306,7 +325,10 @@ func TestWebhookSecretEncryptedAtRest(t *testing.T) {
 	if stored.Value == "" || stored.Value == secret {
 		t.Fatalf("密钥不应明文入库: %q", stored.Value)
 	}
-	plain, err := encrypt.StringDecrypt(stored.Value)
+	if !strings.HasPrefix(stored.Value, wafWebhookSecretPrefix) {
+		t.Fatalf("密文缺少版本前缀，无法与历史明文区分: %q", stored.Value)
+	}
+	plain, err := encrypt.StringDecrypt(strings.TrimPrefix(stored.Value, wafWebhookSecretPrefix))
 	if err != nil || plain != secret {
 		t.Fatalf("解密往返失败: plain=%q err=%v", plain, err)
 	}
@@ -508,6 +530,7 @@ func TestValidateAllowMatchTypeRejectsForgeableDimensions(t *testing.T) {
 		{model.WAFActionAllow, "referer", true},
 		{model.WAFActionAllow, "cookie", true},
 		{model.WAFActionAllow, "header", true},
+		{model.WAFActionAllow, "method", true},
 		{model.WAFActionAllow, "ip", false},
 		{model.WAFActionAllow, "cidr", false},
 		{model.WAFActionAllow, "ip_group", false},
@@ -516,6 +539,7 @@ func TestValidateAllowMatchTypeRejectsForgeableDimensions(t *testing.T) {
 		{model.WAFActionAllow, "expr", false},
 		// deny/log 用这些维度没有风险：伪造只会增加被拦的概率。
 		{model.WAFActionDeny, "ua", false},
+		{model.WAFActionDeny, "method", false},
 		{model.WAFActionLog, "cookie", false},
 		{"challenge", "header", false},
 	}
@@ -633,6 +657,9 @@ func TestValidateWAFRedirectURL(t *testing.T) {
 		"data:text/html,x", "https://a.test/\r\nX-Evil: 1", "/a b",
 		// 浏览器把 \ 规范化为 /，`/\evil.test/x` 等价于 `//evil.test/x`。
 		`/\evil.test/x`, `https://a.test/a\b`,
+		// 绝对地址必须含 host、不能带 userinfo（@ 钓鱼），端口越界也要拒。
+		"http://", "https://", "https://trusted.example.com@evil.com/",
+		"https://a.test:99999/",
 	}
 	for _, target := range invalid {
 		if err := validateWAFRedirectURL(model.WAFActionRedirect, target); err == nil {
@@ -702,5 +729,222 @@ func TestUpdateRuleAllowsEditingLegacyInvalidMatchValue(t *testing.T) {
 		Action: model.WAFActionDeny, Enabled: true,
 	}); err == nil {
 		t.Fatal("改成不存在的 IP 组应被拒绝")
+	}
+}
+
+// ==================== 第二轮复核：allow / 误报 / redirect / expr 补强 ====================
+
+// allow + expr 可以表达与 UA/Referer/Cookie/Method 等价的条件，只按
+// matchType 拉黑名单会被轻松绕过；误报加白内部生成的 expr（只含 ip/path）
+// 必须仍能正常创建。
+func TestValidateAllowRuleRejectsForgeableExpr(t *testing.T) {
+	cases := []struct {
+		expr    string
+		wantErr bool
+	}{
+		{`ip in "6.6.6.6" and path eq "/checkout"`, false},
+		{`path eq "/health" and ip in "1.2.3.4"`, false},
+		{`ua contains "Mozilla"`, true},
+		{`method eq "GET" and path eq "/x"`, true},
+		{`referer contains "trusted" or cookie eq "ok"`, true},
+	}
+	for _, c := range cases {
+		err := validateAllowRule(model.WAFActionAllow, "expr", c.expr)
+		if (err != nil) != c.wantErr {
+			t.Errorf("validateAllowRule(expr=%q) err=%v, wantErr=%v", c.expr, err, c.wantErr)
+		}
+	}
+	// deny 用同样的维度没有风险：伪造只会增加被拦概率。
+	if err := validateAllowRule(model.WAFActionDeny, "expr", `ua contains "curl"`); err != nil {
+		t.Errorf("deny + expr 不应被拒: %v", err)
+	}
+}
+
+func TestCreateRuleRejectsAllowWithForgeableExprOrMethod(t *testing.T) {
+	setupWAFTestDB(t)
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	for _, tc := range []struct{ mt, mv string }{
+		{"method", "GET"},
+		{"expr", `ua contains "Mozilla"`},
+	} {
+		if err := svc.CreateRule(request.WAFRuleCreate{
+			Name: "bypass", Scope: model.WAFScopeGlobal,
+			MatchType: tc.mt, MatchValue: tc.mv, MatchOp: "exact",
+			Action: model.WAFActionAllow,
+		}); err == nil {
+			t.Errorf("allow + %s 应被拒绝，否则可绕过可伪造维度限制", tc.mt)
+		}
+	}
+	var count int64
+	global.DB.Model(&model.WAFRule{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("被拒的规则不应落库, got %d", count)
+	}
+}
+
+func TestMarkFalsePositiveRejectsEmptyIP(t *testing.T) {
+	setupWAFTestDB(t)
+	log := model.WAFLog{
+		WebsiteID: 1, IP: "", Path: "/api/foo",
+		AttackType: "sqli", Action: model.WAFActionDeny,
+	}
+	if err := global.DB.Create(&log).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	if err := svc.MarkFalsePositive(request.WAFFalsePositiveOp{LogID: log.ID}); err == nil {
+		t.Fatal("日志无 IP 时不应生成 path-only 放行规则（会对所有访客关闭防护）")
+	}
+	var count int64
+	global.DB.Model(&model.WAFRule{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("不应生成任何规则, got %d", count)
+	}
+}
+
+// 非 redirect 动作不应把未校验的 redirectUrl 落库。
+func TestNonRedirectRuleDoesNotPersistRedirectURL(t *testing.T) {
+	setupWAFTestDB(t)
+	svc := WAFService{syncRulesFn: func() error { return nil }}
+	if err := svc.CreateRule(request.WAFRuleCreate{
+		Name: "deny-with-junk", Scope: model.WAFScopeGlobal,
+		MatchType: "path", MatchValue: "/x", MatchOp: "exact",
+		Action: model.WAFActionDeny, RedirectURL: "javascript:alert(1)",
+	}); err != nil {
+		t.Fatalf("非 redirect 规则不应因残留值被拒: %v", err)
+	}
+	var rule model.WAFRule
+	if err := global.DB.First(&rule).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rule.RedirectURL != "" {
+		t.Fatalf("非 redirect 规则的 redirectUrl 应清空, got %q", rule.RedirectURL)
+	}
+}
+
+// Lua 的 tokenize 要求 word 以 [%a_] 开头，Go 侧不能放行数字/点开头。
+func TestValidateWAFExprRejectsInvalidWordStart(t *testing.T) {
+	for _, expr := range []string{`1abc eq "x"`, `.foo eq "x"`} {
+		if err := validateWAFExpr(expr); err == nil {
+			t.Errorf("validateWAFExpr(%q) 应拒绝（Lua tokenize 会返回 nil）", expr)
+		}
+	}
+	if err := validateWAFExpr(`ip in "1.2.3.4" and path eq "/x"`); err != nil {
+		t.Errorf("合法误报表达式不应被拒: %v", err)
+	}
+}
+
+// 禁用的 IP 组不会被导出到 rules.json，引用它等于「保存成功但永不命中」。
+func TestValidateRuleMatchValueRejectsDisabledIPGroup(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.Create(&model.WAFIPGroup{
+		Name: "disabled", Scope: model.WAFScopeGlobal, CIDRs: "1.2.3.4/32",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Enabled 字段带 gorm default:true，INSERT 时零值 false 会被默认值覆盖，
+	// 必须显式 UPDATE 才能构造出「禁用组」。
+	if err := global.DB.Model(&model.WAFIPGroup{}).Where("name = ?", "disabled").
+		Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRuleMatchValue("ip_group", "disabled"); err == nil {
+		t.Fatal("引用被禁用的 IP 组应被拒绝")
+	}
+}
+
+// ==================== 第三轮复核：残片写入失败 / 超长行 / 解密失败 ====================
+
+// 残片文件无法创建时，绝不能落到「删除整批」分支：完整 .collecting 必须保留。
+func TestIngestLogsKeepsWholeBatchWhenRemainderDirBlocked(t *testing.T) {
+	setupIngestTestGlobals(t)
+	oldEntries := wafIngestMaxEntries
+	wafIngestMaxEntries = 3
+	t.Cleanup(func() { wafIngestMaxEntries = oldEntries })
+
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		b.WriteString(`{"websiteId":1,"ip":"1.1.1.1","action":"deny"}`)
+		b.WriteByte('\n')
+	}
+	original := b.String()
+	logPath := prepareIngestBuffer(t, original)
+
+	// 把 .collecting.remain 占成一个目录，使 os.OpenFile 失败。
+	remainDir := logPath + ".collecting.remain"
+	if err := os.MkdirAll(remainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(remainDir) })
+
+	WAFService{}.IngestLogs()
+
+	got, err := os.ReadFile(logPath + ".collecting")
+	if err != nil {
+		t.Fatalf("残片写入失败时应保留完整 .collecting: %v", err)
+	}
+	if string(got) != original {
+		t.Fatalf("完整批次被改写: got %d bytes, want %d", len(got), len(original))
+	}
+}
+
+// 超长行被丢弃后，其后的合法行仍要正常入库（且不会把整行读进内存）。
+func TestIngestLogsOverlongLineDoesNotSwallowFollowingLines(t *testing.T) {
+	setupIngestTestGlobals(t)
+	oldLine := wafIngestMaxLineSize
+	wafIngestMaxLineSize = 64
+	t.Cleanup(func() { wafIngestMaxLineSize = oldLine })
+
+	var b strings.Builder
+	b.WriteString(`{"detail":"` + strings.Repeat("A", 4096) + `"}` + "\n")
+	for i := 0; i < 3; i++ {
+		b.WriteString(`{"websiteId":1,"ip":"1.1.1.1","action":"deny"}`)
+		b.WriteByte('\n')
+	}
+	logPath := prepareIngestBuffer(t, b.String())
+
+	WAFService{}.IngestLogs()
+
+	var count int64
+	global.DB.Model(&model.WAFLog{}).Count(&count)
+	if count != 3 {
+		t.Fatalf("超长行之后的合法日志应全部入库, got %d / 3", count)
+	}
+	if _, err := os.Stat(logPath + ".collecting"); !os.IsNotExist(err) {
+		t.Fatalf("无剩余时 .collecting 应被删除: %v", err)
+	}
+}
+
+// 加签密钥解密失败时不能静默降级成无认证外发，且设置页应显示「未设置」。
+func TestWebhookSignSecretUnavailableDisablesNotifications(t *testing.T) {
+	setupWAFTestDB(t)
+	if err := global.DB.AutoMigrate(&model.Setting{}); err != nil {
+		t.Fatal(err)
+	}
+	setTestEncryptKey(t)
+	settings := map[string]string{
+		"WAFWebhookSecret":   wafWebhookSecretPrefix + "ciphertext-that-cannot-be-decrypted",
+		"WAFWebhookAuthType": webhook_sender.AuthSign,
+		"WAFWebhookEnable":   "true",
+		"WAFWebhookURL":      "https://example.com/hook",
+		"WAFWebhookMethod":   constant.Custom,
+	}
+	for k, v := range settings {
+		if err := global.DB.Create(&model.Setting{Key: k, Value: v}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := webhookSecretFromSetting(); got != "" {
+		t.Fatalf("解密失败时应返回空串而不是密文原文, got %q", got)
+	}
+	if _, ok := wafWebhookOptions(); ok {
+		t.Fatal("加签密钥不可用时不应外发（不能降级成无认证）")
+	}
+	res, err := (WAFService{}).GetWebhookSetting()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["secretSet"] != false {
+		t.Fatalf("解密失败时 secretSet 应为 false, got %v", res["secretSet"])
 	}
 }

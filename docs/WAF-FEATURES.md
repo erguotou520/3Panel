@@ -1,6 +1,6 @@
 # 3panel WAF 功能文档
 
-> 状态日期：**2026-11-12**（第二轮 P2/P3 修复之后）。
+> 状态日期：**2026-11-29**（第二轮子智能体复核修复之后；§0 中的部署验证与压测历史数据仍以各自记录日期为准）。
 > 定位：对标 1Panel 商业版 WAF 与雷池（SafeLine）的**自研规则 / 语义检测引擎**；当前代码**不含任何 ML / 机器学习模块**，也没有虚拟补丁引擎。
 > 范围：仅覆盖 3Panel 管理的 OpenResty 服务，不接管或修改用户自行部署的 Nginx。
 > 阅读须知：**§0 是真实部署验证与已实现事实；§2 是产品设计稿 / 规划清单，其中大量条目尚未实现**。请勿据 §2 判断当前能力；每条均已标注状态。历史审计与逐条修复验证记录按安全策略单独归档（含未修复项的定位与可运行 PoC），**不随仓库分发**，避免公开披露未修复漏洞。
@@ -9,7 +9,7 @@
 
 ---
 
-## 0. 当前实现与验证状态（2026-11-12）
+## 0. 当前实现与验证状态（部署验证：2026-11-12；代码修复：2026-11-29）
 
 > 本节记录历次真实部署验证与压测，结论以 2026-11-12 为准。下方"检出率 / 压测"等历史数据来自 2026-10-02 的部署，部分依赖已不可复现的数据集，**不得当作当前可复验的验收结论**。
 
@@ -29,7 +29,7 @@
 
 原因：`bench_waf.sh` 用 `worker_cpu_affinity 00000001` 把 4 个 worker 全部钉在 CPU0，nginx 自身即瓶颈，Lua 开销被排队噪声淹没；且该机 Docker Hub / `openresty:alpine` 不可达，只能用 `ab` 而非 `wrk`，每轮不 keep-alive，绝对值偏低。**结论：`<5%` 延迟增量需在 CPU 独占或预留核的稳定 Linux 主机上、用 `wrk` 重新测量后才能判定；截至 2026-11-12 仍处于「未验证」状态。**
 
-**端到端与单元测试**：生产同款镜像下 `e2e_smoke.sh` 现有 36 项断言（其中 19 项为 2026-11-12 补齐，**尚未在 Docker 生产镜像复跑**）；Go `utils/waf` / `app/service` 测试通过；本轮 Go 全量 `go test ./...` 通过；Lua 单测 **756 passed**（`waf_test.lua`）。
+**端到端与单元测试**：`e2e_smoke.sh` 现有 36 个 `check` 断言 + 2 个日志断言（共 38 项，其中 19 个 `check` 为 2026-11-28 补齐，**尚未在 Docker 生产镜像复跑**）；Go `utils/waf` / `app/service` 测试通过；Go 全量 `go test ./...` 通过；Lua 单测 **764 passed**（`waf_test.lua`）。
 
 **检出率历史回放（依赖不可复现数据集，不作为当前验收结论）**
 
@@ -53,11 +53,11 @@
 
 **已实现（准确清单）**：站点级数据面热启停、SQLi/XSS/RCE/LFI/SSRF/危险上传检测，以及 Log4Shell、SSTI、XXE、Java/PHP 反序列化、模板/代码注入和高危暴露路径检测；全局/站点名单、TTL、`allow`/`deny`/`log`/`challenge`/`redirect` 五种动作（`redirect` 需配置目标地址，命中返回 302）、CC、机器人与扫描行为检测、请求走私检测、日志检索/统计/导出/一键加白、误报标记并生成 24 小时站点 IP+路径组合放行规则、GeoIP 归属地、Webhook，以及规则文件与 Lua 模块的原子更新。Go 控制面将无 TTL 的 exact 名单规则预编译为哈希表，Lua 请求面直接查表，其他规则保留解释执行。首次为站点安装 Lua 入口需要一次 OpenResty reload；安装完成后的日常启停只更新数据面，不 reload。前端既保留单站点设置中的 WAF 页签，也提供「网站 > WAF 防护」独立入口（两者均已实测可用）。
 
-> 注意（当前仍存在的边界）：误报标记在日志缺 `path`、或 `path` 同时含单双引号时**直接返回错误、不再生成整 IP 放行**，管理员需改用「加入白名单」（整 IP，带二次确认）或手工建规则；Webhook 加签 secret 已加密入库（兼容历史明文），但管理端点的操作日志注解**只覆盖写操作**，且带路径参数的路由（`/waf/rules/:id`、`/waf/ip-groups/:id/delete`）经 core 代理转发时 `c.FullPath()` 为空，**审计记录不会写入**。详见 §0 末尾遗留清单。
+> 注意（当前仍存在的边界）：误报标记在日志缺 `path`、缺 `ip`、或 `path` 同时含单双引号时**直接返回错误**（不生成整 IP 或 path-only 的全局放行），管理员需改用「加入白名单」（整 IP，带二次确认）或手工建规则；新建 `allow` 规则禁用 UA/Referer/Cookie/Header/Method 等可伪造维度，`expr` 中引用这些变量同样被拒；`redirect` 目标允许外部 http(s) 域名，属于管理员显式配置，**存在把访客送出本站的钓鱼面**，配置时需自行确认目标可信。Webhook 加签 secret 以 `enc:v1:` 前缀标记密文（无前缀按历史明文处理），解密失败时明确报错而不会把密文当密钥。管理端点的操作日志注解**只覆盖写操作**，且带路径参数的路由（`/waf/rules/:id`、`/waf/ip-groups/:id/delete`）经 core 代理转发时 `c.FullPath()` 为空，**审计记录不会写入**。详见 §0 末尾遗留清单。
 
 安全与运行约束：请求阶段从共享内存读取规则；规则文件由后台定时器刷新；事件先进入共享内存队列，再由定时器批量落盘。日志来源 IP 与规则匹配统一使用经过 OpenResty `real_ip` 处理后的 `remote_addr`，不直接信任客户端传入的 `X-Forwarded-For`。包含密码、令牌、Cookie 等敏感字段的日志值整体遮蔽，超长字段截断。
 
-当前自动验证：Go WAF service/exporter 测试（本轮 `go test ./...` 全量通过）、Lua 单元测试（756 passed）、Docker OpenResty 端到端测试。端到端测试包含无需 reload 的关闭/重新开启验证，以及 2026-11-12 补齐的 `.php` 正常 URL、chunked、>16KB 落盘、>1MB、Content-Type 变体、JSON `\uXXXX`、第 101 个请求头、大 multipart 上传等回归断言。可执行命令：
+当前自动验证：Go WAF service/exporter 测试（`go test ./...` 全量通过）、Lua 单元测试（764 passed）、Docker OpenResty 端到端测试。端到端测试包含无需 reload 的关闭/重新开启验证，以及 2026-11-28 补齐的 `.php` 正常 URL、chunked、>16KB 落盘、>1MB、Content-Type 变体、JSON `\uXXXX`、第 101 个请求头、大 multipart 上传等回归断言；e2e `nginx.conf` 已补齐三个共享字典与 `$waf_challenge_secret`，但**这些新配置尚未在 Docker 实跑**。可执行命令：
 
 ```bash
 cd agent && go test ./... -count=1
@@ -76,7 +76,7 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 
 历史记录（2026-09-30，本地 Docker `wrk`，已被本轮结论取代）：三个端口交错测量、7 轮 × 5 秒取中位数，根路径总吞吐下降 2.71%，普通 API 路径 `/api/users/123` 总下降 4.93%（空 Lua hook 0.29%，WAF 逻辑 4.66%），相较优化前约 25.8% 已降至本地吞吐预算内。该组数据自身已暴露问题——根路径测量中空 Lua 端口比无 Lua 基线高 2.90%，且吞吐不能替代 P99 延迟对照。**本轮在 248 上复测未能复现该结论，`<5%` 目前处于未验证状态**，以本文开头「压测结论」一节为准。
 
-生产同款 `1panel/openresty:1.31.1.1-2-4-noble` 镜像下 `e2e_smoke.sh` 原有 20 项已通过（本轮在 248 实测）；2026-11-12 新增的 19 项断言**尚未在 Docker 环境复跑**，不要据此宣称已通过。第一阶段三条验收标准的当前状态（**截至 2026-11-12 均未取得可复验的通过结论**）：检出率依赖不可复现数据集 → **未验证**；误报率 `<= 0.1%` → **未验证**；`<5%` 延迟增量因测量噪声 → **未验证**。控制面 API 到数据面的完整链路与浏览器验证本轮已完成。P1-P3 未实现项目继续以本文 §2 状态标注为准。
+生产同款 `1panel/openresty:1.31.1.1-2-4-noble` 镜像下 `e2e_smoke.sh` 原有 18 个 `check` + 2 个日志断言（共 20 项）已通过（历史在 248 实测）；2026-11-28 新增的 19 个 `check` 断言**尚未在 Docker 环境复跑**，不要据此宣称已通过。现共 36 个 `check` + 2 个日志断言 = 38 项。第一阶段三条验收标准的当前状态（**截至 2026-11-12 均未取得可复验的通过结论**）：检出率依赖不可复现数据集 → **未验证**；误报率 `<= 0.1%` → **未验证**；`<5%` 延迟增量因测量噪声 → **未验证**。控制面 API 到数据面的完整链路与浏览器验证本轮已完成。P1-P3 未实现项目继续以本文 §2 状态标注为准。
 开启 CC/bot 后的短测另行记录：CC 计数已改为按时间桶 key 的 shared-dict 原子 `incr`，去掉每请求 JSON 编解码；3 轮 × 3 秒交错测量中，CC+bot 组合 `/api/users/123` 总损耗为 4.08%，而仅 CC 的结果约 14.72%（该组基线波动较大，需在稳定 Linux 主机复测）。因此该组 `<5%` 结论同样不可外推为所有策略、所有机器和 P99 延迟均达标。
 
 ### 第二轮修复与遗留（2026-11-12）
@@ -84,13 +84,22 @@ python3 agent/utils/waf/replay_detect_log.py /path/to/detect_log.xlsx
 本轮为 P2/P3 修复轮，Go 控制面、Lua 数据面、前端三组并行完成；Go 全量 `go test ./...` 通过、Lua `waf_test.lua` 756 passed。**完整清单与逐条验证单独归档，不随仓库分发**（理由见文首阅读须知），此处仅列与本文能力判断相关的要点：
 
 - 已修（摘）：CSV 公式注入、Webhook SSRF 加固、`IngestLogs` 流式+上限、站点级 `log` 规则短路全局名单、`waflog` 写失败不推进游标、challenge token 正则兼容标准 base64、Webhook 加签 secret 加密入库、规则 `matchValue` 后端按 `matchType` 校验、GeoIP.mmdb 下载校验与原子落盘、Lua 模块原子写、非法 regex/expr 规则打 WARN、前端 10 项。
-- 第三轮（2026-11-28）再收口三处：challenge 通过后不再整体跳过 CC（改为阈值放大 10 倍，超限直接拦截；cookie 3600s→900s 并绑定 host）、新建 allow 规则禁止匹配 UA/cookie/referer/header 等可伪造维度、日志缺 `path` 时不再降级为整 IP 加白。Lua `waf_test.lua` 现 756 passed。
+- 第三轮（2026-11-28）再收口三处：challenge 通过后不再整体跳过 CC（改为阈值放大 10 倍，超限直接拦截；cookie 3600s→900s 并绑定 host）、新建 allow 规则禁止匹配 UA/cookie/referer/header 等可伪造维度、日志缺 `path` 时不再降级为整 IP 加白（当时 Lua 单测 756 passed）。
 - 第四轮（2026-11-28）收口共享字典与规则加载的 fail-open：
   - 共享内存按故障域拆成 `waf_dict`（规则快照/探针，32m）、`waf_cc_dict`（CC 计数，16m）、`waf_log_dict`（日志队列，16m）。此前三者共用一个 32m 字典，任一功能打满会同时拖垮另外两个。`wafEnsureHTTPConfig` 逐个补齐缺失字典，已存在的保留运维自定义大小。**存量部署**在下次「开启任一站点 WAF」时补齐并 reload；在此之前 Lua 自动退回 `waf_dict`，功能不中断，只是没有隔离。
   - 字典不可用（未声明 / 已满 / `incr` 异常）时**不再整体放行**：CC 降级为每 worker 有界本地计数（2048 键，仍按窗口统计、超限照常处置）；日志队列不可用时事件直接追加落盘。两者在剩余空间低于 20% 时调用 `flush_expired` 回收并打 WARN。
   - `rules.json` 区分「不存在」与「坏了」：文件不存在 = 尚未导出，按未启用正常放行；文件存在但不可读 / 解析失败且**没有可用快照**时返回 **503**（配置故障，不静默放行全部流量）；已有快照则继续用旧快照并记 ERR。
-  - Lua `waf_test.lua` 现 **756 passed**。
-- **仍未修 / 需决策的遗留**（勿写成已实现）：多租户共享挂载可读全平台 WAF 规则（需改 PHP 容器挂载模型并配套迁移/灰度）；P2-12 审计注解仅覆盖写操作；challenge 无一次性 nonce（当前挑战不是交互式提交，没有可绑定 nonce 的递交环节，已用 900s TTL + host 绑定 + 挑战后仍计数缓解）。单测里的 `ngx.re` 是 Lua pattern 近似实现（只覆盖分支），真实 PCRE 语义仍由 `e2e_smoke.sh` 验证。
+  - （当时 Lua 单测 756 passed。）
+- 第五轮（2026-11-29）第二轮子智能体复核后的回归修复：Lua 单测 **764 passed**（+8）、Go 全量 `go test ./...` / `go vet` / `gofmt` 通过：
+  - **跨 worker 一致性（阻断项）**：`rules.json` 的 `load_failure` 改为发布到共享字典，避免「只有持锁 worker 503、其余 worker 静默放行全部流量」。
+  - **层内 log 不再吞拦截**：`eval_list` / `prefer_result` / `eval_layer` 让 `deny`/`challenge`/`redirect` 恒优先于 `log`（含 compiled 快表路径），补 4 条断言。
+  - **allow 绕过收口**：`method` 加入可伪造维度黑名单；`allow + expr` 引用 `ua/referer/cookie/method` 一律拒绝（误报加白生成的 `ip`/`path` 表达式不受影响）；`UpdateRule` 豁免收紧为「匹配条件完全未变」。
+  - **误报加白**：日志缺 `ip` 时直接报错，不再生成对所有访客关闭防护的 path-only 放行规则。
+  - **日志完整性**：`IngestLogs` 达到 64MB / 20 万条上限时把未消费字节写回 `.collecting` 供下轮继续（旧实现永久丢弃剩余日志、且不触发 webhook / 上报）；超长行丢弃但不写回，避免无限重试。
+  - **告警可用性**：Webhook secret 加 `enc:v1:` 版本前缀，解密失败明确报错，不再把密文当 HMAC 密钥（否则加签消息静默失效而面板仍显示「已配置」）。
+  - **降级韧性**：`waflog` 降级日志 60 秒限频、`flush` 无缓冲整批写、`log_event` 恢复 pcall；`cc` 降级表满时不再整体清空（避免「填满即重置配额」）；`challenge` 缺 `$waf_challenge_secret` 时返回 503 而非签发验不过的 cookie（避免无限 reload）。
+  - **校验 / 前端 / 配置**：`redirect` 目标校验 host、userinfo 与端口，非 redirect 规则清空残留值；CSV 公式前导空白；`expr` 词首与 Lua tokenizer 对齐；`ip_group` 只认启用组；AWS IMDSv6（`fd00:ec2::/48`）加入 webhook 拒绝表；前端修复「新建 allow 静默改 matchType 导致 400 / 语义突变」、编辑态改 allow 被后端拒绝、redirectUrl 前后端校验不一致、`WAFRule` 类型缺 `challenge`/`redirect`/`redirectUrl`；e2e `nginx.conf` 补齐三个共享字典与 `$waf_challenge_secret`；文档状态日期与断言口径统一。
+- **仍未修 / 需决策的遗留**（勿写成已实现）：多租户共享挂载可读全平台 WAF 规则（需改 PHP 容器挂载模型并配套迁移/灰度）；带路径参数的路由经 core 代理时审计不写入；`rules.json` 损坏且无快照时 fail-closed 会波及所有曾启用过 WAF 的站点（含软关闭站点），且无 fail-open 逃生开关，属可用性取舍；challenge 无真实 JS 计算 / 一次性 nonce，cookie-jar 客户端可零成本通过并获 10 倍 CC 配额（已用 900s TTL + host 绑定 + 独立计数桶 + 超限 deny 缓解）；`.collecting` 在 DB 持续失败时无重试上限与死信隔离，主文件可能延迟轮转；GeoIP.mmdb 下载只校验大小与字面 marker，未用 `maxminddb` 实际打开验证；e2e 新增断言与字典配置仍未在 Docker 生产镜像复跑；单测里的 `ngx.re` 是 Lua pattern 近似实现（只覆盖分支），真实 PCRE 语义仍由 `e2e_smoke.sh` 验证。
 
 ### 多租户挂载隔离（未实施，方案）
 

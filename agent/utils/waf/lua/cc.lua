@@ -81,9 +81,12 @@ local function fallback_count(key, window)
         if fallback_size >= FALLBACK_MAX_KEYS then
             fallback_sweep(now)
             if fallback_size >= FALLBACK_MAX_KEYS then
-                fallback_counts = {}
-                fallback_size = 0
-                ngx.log(ngx.WARN, "[waf] cc fallback table full of live keys, resetting (degraded counting)")
+                -- 全是 live 键：绝不清空。直接重置会把攻击者自己的计数也
+                -- 归零，等于给了「填满降级表即可重置配额」的入口。
+                -- 未见过的 key 一律按已超限处置，已有键仍继续累加。
+                degraded_log("[waf] cc fallback table full of live keys; "
+                    .. "new keys are treated as over-limit")
+                return math.huge
             end
         end
         fallback_size = fallback_size + 1

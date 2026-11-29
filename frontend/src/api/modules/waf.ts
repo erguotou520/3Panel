@@ -9,7 +9,7 @@ export interface WAFRule {
     matchType: string;
     matchValue: string;
     matchOp?: string;
-    action: 'allow' | 'deny' | 'log';
+    action: 'allow' | 'deny' | 'log' | 'challenge' | 'redirect';
     ttl?: number;
     enabled?: boolean;
     remark?: string;
@@ -20,6 +20,8 @@ export interface WAFRule {
      */
     /** 白名单「加白时仍检测」：放行但继续检测，只记日志不拦截 */
     keepInspecting?: boolean;
+    /** redirect 动作的目标地址：http(s) 绝对地址或以单个 / 开头的站内路径 */
+    redirectUrl?: string;
     createdAt?: string;
 }
 

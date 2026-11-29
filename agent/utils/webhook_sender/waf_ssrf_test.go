@@ -101,6 +101,7 @@ func TestWAFAllowedIPPolicy(t *testing.T) {
 		{"2001:db8::1", false},
 		{"2002:7f00:1::", false},   // 6to4 内嵌 127.0.0.1
 		{"64:ff9b::7f00:1", false}, // NAT64 内嵌 127.0.0.1
+		{"fd00:ec2::254", false},   // AWS IMDSv6 元数据（落在 ULA 段内）
 		// 允许
 		{"8.8.8.8", true},
 		{"1.1.1.1", true},

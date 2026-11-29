@@ -570,6 +570,10 @@ var blockedWebhookPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),
 	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fec0::/10"),
+	// AWS IMDS 的 IPv6 端点 fd00:ec2::254 落在 ULA 段内；WAF webhook 路径
+	// 刻意放行 ULA（内网自建服务），但云元数据必须单独挡掉，否则相当于
+	// 只做了 IPv4 169.254.169.254 一半的防护。
+	netip.MustParsePrefix("fd00:ec2::/48"),
 }
 
 func pinnedHost(ip net.IP, port string) string {

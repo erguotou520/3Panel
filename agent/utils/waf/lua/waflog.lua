@@ -24,6 +24,16 @@ local function get_dict()
     return nil, nil
 end
 
+-- 降级日志限频：字典坏掉时每个事件都打一条 ERR，会在攻击高峰把 error_log
+-- 写爆（与 cc.lua 的降级日志保持同一策略，60 秒最多一条）。
+local last_degraded_log = 0
+local function degraded_log(msg)
+    local now = ngx.now()
+    if now - last_degraded_log < 60 then return end
+    last_degraded_log = now
+    ngx_log(ERR, msg)
+end
+
 -- 队列不可用时的兜底：直接追加到事件文件。
 -- 请求路径上做一次 IO 只在降级状态发生（字典未声明 / 已满 / 分配失败），
 -- 换来的是事件不再静默丢失 —— 旧实现在这些分支直接 return false，日志就
@@ -32,22 +42,22 @@ local function append_direct(line)
     local path = config.get_log_path()
     local f, err = io.open(path, "a")
     if not f then
-        ngx_log(ERR, "[waf] log queue unavailable and cannot open ", path, ": ", tostring(err))
+        degraded_log("[waf] log queue unavailable and cannot open " .. path .. ": " .. tostring(err))
         return false
     end
     -- 无缓冲 + 一次写出「整行 + 换行」：让一条事件尽量只对应一次 write(2)。
     -- 多 worker 并发 append 时，stdio 缓冲会把长行拆成多次写，可能把一行 JSON
     -- 从中间截断；Go 侧按行解析时半行会被 json.Unmarshal 失败后丢弃。
-    f:setvbuf("no")
+    if f.setvbuf then f:setvbuf("no") end
     local ok, write_err = f:write(line .. "\n")
     local close_ok, close_err = f:close()
     if not ok then
-        ngx_log(ERR, "[waf] direct log append failed: ", tostring(write_err))
+        degraded_log("[waf] direct log append failed: " .. tostring(write_err))
         return false
     end
     -- close 会 flush 尾部数据，这里失败等于最后一条没落盘。
     if not close_ok then
-        ngx_log(ERR, "[waf] direct log append close failed: ", tostring(close_err))
+        degraded_log("[waf] direct log append close failed: " .. tostring(close_err))
         return false
     end
     return true
@@ -68,7 +78,7 @@ local function maybe_reclaim(dict)
     end
     if not dict:add(RECLAIM_KEY, true, RECLAIM_INTERVAL) then return end
     if dict.flush_expired then dict:flush_expired(1000) end
-    ngx_log(ERR, "[waf] log queue dict low free space: " .. tostring(free) .. "/" .. tostring(capacity))
+    degraded_log("[waf] log queue dict low free space: " .. tostring(free) .. "/" .. tostring(capacity))
 end
 
 local schedule_flush
@@ -96,11 +106,15 @@ local function flush(premature, path)
         local f = io.open(path, "a")
         if not f then
             dict:delete(SCHEDULED_KEY)
-            ngx_log(ERR, "[waf] cannot open log file: ", path)
+            degraded_log("[waf] cannot open log file: " .. path)
             ngx.timer.at(1, flush, path)
             return
         end
-        local ok_write, write_err = f:write(table.concat(lines, "\n"), "\n")
+        -- 与 append_direct 一样无缓冲、一次写出整批：避免 stdio 把长行拆成
+        -- 多次 write 后与降级直写路径交错，产生半行 JSON。
+        -- 测试环境可能注入不带 setvbuf 的 io.open stub，做存在性检查。
+        if f.setvbuf then f:setvbuf("no") end
+        local ok_write, write_err = f:write(table.concat(lines, "\n") .. "\n")
         local ok_close, close_err = f:close()
         -- 写盘（含 close 时的 flush）失败：不删任何队列项、不推进游标，
         -- 下一轮从同一 cursor 整批重跑，事件不会静默丢失。
@@ -108,8 +122,8 @@ local function flush(premature, path)
         -- 由 agent 入库侧容忍（本轮不引入去重 / 独立队列 dict）。
         if not ok_write or not ok_close then
             dict:delete(SCHEDULED_KEY)
-            ngx_log(ERR, "[waf] write waf events failed, will retry: ",
-                tostring(write_err or close_err))
+            degraded_log("[waf] write waf events failed, will retry: "
+                .. tostring(write_err or close_err))
             ngx.timer.at(1, flush, path)
             return
         end
@@ -150,24 +164,24 @@ function _M.emit(event)
     end
     local dict, dict_name = get_dict()
     if not dict then
-        ngx_log(ERR, "[waf] no shared dict for log queue (waf_log_dict/waf_dict missing), ",
-            "writing event directly")
+        degraded_log("[waf] no shared dict for log queue (waf_log_dict/waf_dict missing), "
+            .. "writing event directly")
         return append_direct(line)
     end
     maybe_reclaim(dict)
     local seq, err = dict:incr(SEQ_KEY, 1, 0)
     if not seq then
         -- 队列满或字典异常：直接落盘，避免事件静默丢失。
-        ngx_log(ERR, "[waf] cannot allocate log queue sequence on ", dict_name,
-            ": ", tostring(err), "; writing event directly")
+        degraded_log("[waf] cannot allocate log queue sequence on " .. tostring(dict_name)
+            .. ": " .. tostring(err) .. "; writing event directly")
         return append_direct(line)
     end
     local ok, set_err = dict:set(QUEUE_PREFIX .. seq, line, 60)
     if not ok then
         -- seq 已占用，该位置成为永久空洞（seq 单调、不复用）。事件改为直接
         -- 落盘，不再丢弃；flush 会跳过空洞、只提交确有内容的 seq。
-        ngx_log(ERR, "[waf] cannot enqueue log event on ", dict_name, ": ",
-            tostring(set_err), "; writing event directly")
+        degraded_log("[waf] cannot enqueue log event on " .. tostring(dict_name) .. ": "
+            .. tostring(set_err) .. "; writing event directly")
         return append_direct(line)
     end
     return schedule_flush(config.get_log_path())

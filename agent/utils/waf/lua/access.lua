@@ -19,6 +19,8 @@ local iplist = require("waf.iplist")
 local ngx_say = ngx.say
 local ngx_exit = ngx.exit
 local rules_started = false
+-- log_event 失败告警限频：降级时每请求一条 ERR 会把 error_log 写爆。
+local last_log_error = 0
 
 -- 已通过 JS 挑战的请求，CC 阈值放大倍数。
 -- 挑战 cookie 的语义是「这是一个会执行 JS 的浏览器」，用来降低误伤，
@@ -156,10 +158,11 @@ local function redirect_to(cfg, target)
 end
 
 local function log_event(action, layer, attack_type, rule, detail, start_ms, body)
-    -- emit 只写共享内存队列，不涉及 IO；这里不再 pcall（见文件头说明）。
+    -- 字典不可用时 waflog.emit 会退化成请求路径上的同步磁盘 IO，任何异常
+    -- 都不能让「记日志」反过来把正常请求打成 500，所以这里保留 pcall。
     local now_ms = ngx.now() * 1000
     local request_start_ms = ngx.req.start_time and ngx.req.start_time() * 1000 or now_ms
-    waflog.emit({
+    local ok, emit_err = pcall(waflog.emit, {
         websiteId = config.get_site_id(),
         ruleId = rule and rule.id or "",
         ruleName = rule and rule.name or "",
@@ -175,6 +178,13 @@ local function log_event(action, layer, attack_type, rule, detail, start_ms, bod
         requestBody = config.sanitize_log_value(body),
         durationMs = math.floor((now_ms - request_start_ms) * 100) / 100,
     })
+    if not ok then
+        local now = ngx.now()
+        if now - last_log_error >= 60 then
+            last_log_error = now
+            ngx.log(ngx.ERR, "[waf] log_event failed (request continues): ", tostring(emit_err))
+        end
+    end
 end
 
 -- ============ 请求体采集 ============

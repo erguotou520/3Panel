@@ -61,7 +61,11 @@ error_log /logs/error.log warn;
 events { worker_connections 256; }
 http {
   lua_package_path "/www/?.lua;;";
+  # 与生产一致地拆成三个字典，否则 e2e 只覆盖 get_dict() 的回退路径，
+  # waf_cc_dict / waf_log_dict 的隔离能力永远测不到。
   lua_shared_dict waf_dict 32m;
+  lua_shared_dict waf_cc_dict 16m;
+  lua_shared_dict waf_log_dict 16m;
   access_log off;
   server {
     listen 80;
@@ -70,6 +74,9 @@ http {
     client_max_body_size 50m;
     client_body_buffer_size 16k;
     set \$waf_site_id 1;
+    # 挑战页签发 cookie 需要密钥；缺失时 challenge.respond() 会直接 503，
+    # 挑战相关断言在 e2e 里就永远覆盖不到。
+    set \$waf_challenge_secret e2e-test-secret;
     set \$waf_rules_path $WAF_DIR/rules.json;
     set \$waf_log_path /logs/waf_events.log;
     access_by_lua_file $WAF_DIR/entry.lua;

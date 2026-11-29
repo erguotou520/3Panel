@@ -28,6 +28,9 @@
                 <el-select v-model="form.matchType">
                     <el-option v-for="t in availableMatchTypes" :key="t" :label="t" :value="t" />
                 </el-select>
+                <div v-if="forgeableHint && form.action === 'allow'" class="text-xs text-orange-500 mt-1">
+                    {{ forgeableHint }}
+                </div>
             </el-form-item>
             <el-form-item :label="$t('website.wafMatchOp')">
                 <el-select v-model="form.matchOp">
@@ -85,7 +88,7 @@
                 prop="redirectUrl"
                 :rules="redirectRules"
             >
-                <el-input v-model="form.redirectUrl" placeholder="https://example.com/login" />
+                <el-input v-model="form.redirectUrl" maxlength="2048" placeholder="https://example.com/login" />
                 <div class="text-xs text-gray-400 mt-1">{{ $t('website.wafRedirectUrlTip') }}</div>
             </el-form-item>
 
@@ -114,7 +117,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import i18n from '@/lang';
 import { MsgSuccess } from '@/utils/message';
 import { createWAFRule, updateWAFRule, WAF_GEO_COUNTRIES } from '@/api/modules/waf';
@@ -163,25 +166,88 @@ const rules = reactive({
     required: [{ required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' }],
 });
 
-// allow 规则不能依赖客户端可伪造的维度（后端 validateAllowMatchType 会拒绝）。
-// 编辑存量 allow + ua 规则时要保留当前值，否则下拉框显示为空、一保存就把
-// matchType 改掉。
-const FORGEABLE_MATCH_TYPES = ['ua', 'referer', 'header', 'cookie'];
+// allow 规则不能依赖客户端可伪造的维度（后端 validateAllowRule 会拒绝）。
+// method 与 UA/Referer/Cookie/Header 一样由客户端决定；expr 还能引用这些
+// 变量，后端会按表达式变量做二次校验。编辑存量 allow 规则时保留原维度。
+const FORGEABLE_MATCH_TYPES = ['ua', 'referer', 'header', 'cookie', 'method'];
+const originalAction = ref('deny');
+const originalMatchType = ref('ip');
+const originalMatchValue = ref('');
+const forgeableHint = ref('');
+
+// 只有「编辑存量 allow 规则、且匹配条件完全没动」才保留可伪造维度，
+// 与后端 UpdateRule 的 legacyAllow（还比对 matchValue）对齐。
+const keepLegacyForgeable = () =>
+    isEdit.value &&
+    originalAction.value === 'allow' &&
+    form.matchType === originalMatchType.value &&
+    form.matchValue === originalMatchValue.value;
 const availableMatchTypes = computed(() =>
     form.action === 'allow'
-        ? matchTypes.filter((t) => !FORGEABLE_MATCH_TYPES.includes(t) || t === form.matchType)
+        ? matchTypes.filter(
+              (t) => !FORGEABLE_MATCH_TYPES.includes(t) || (keepLegacyForgeable() && t === form.matchType),
+          )
         : matchTypes,
 );
 
-// 前端只做与后端一致的形态校验：http(s) 绝对地址，或单个 / 开头的站内路径。
-// 真正的安全校验在后端 validateWAFRedirectURL，这里是为了避免白填一遍再被拒。
+// 粗判 allow + expr 是否引用了可伪造变量（后端 validateAllowRule 会拒绝）。
+const exprUsesForgeableVar = () => {
+    if (form.matchType !== 'expr') return false;
+    const stripped = String(form.matchValue || '').replace(/"[^"]*"|'[^']*'/g, '');
+    return /\b(ua|referer|cookie|method)\b/.test(stripped);
+};
+
+// 可见地重置维度并清空匹配值：旧实现只改 matchType 不动 matchValue，
+// 提交必然 400；若用户恰好填了合法 IP，会静默保存出一条语义完全不同的规则。
+const resetForgeableDimension = () => {
+    form.matchType = 'ip';
+    form.matchValue = '';
+    forgeableHint.value = i18n.global.t('website.wafForgeableAllowTip');
+};
+
+watch(
+    () => form.action,
+    (action, prev) => {
+        if (action !== 'allow') {
+            forgeableHint.value = '';
+            return;
+        }
+        if (prev === 'allow' || keepLegacyForgeable()) return;
+        if (FORGEABLE_MATCH_TYPES.includes(form.matchType) || exprUsesForgeableVar()) {
+            resetForgeableDimension();
+        }
+    },
+);
+
+// 前端只做与后端一致的形态校验：http(s) 绝对地址（需含 host、不含 userinfo），
+// 或单个 / 开头的站内路径；长度、空白、反斜杠、控制字符一并拦下，
+// 避免表单校验通过后又被后端 validateWAFRedirectURL 拒绝。
 const redirectRules = [
     { required: true, message: i18n.global.t('commons.rule.requiredInput'), trigger: 'blur' },
     {
         validator: (_rule: any, value: string, callback: any) => {
             if (!value) return callback();
-            const ok = /^https?:\/\/.+/i.test(value) || (value.startsWith('/') && !value.startsWith('//'));
-            return ok ? callback() : callback(new Error(i18n.global.t('website.wafRedirectUrlInvalid')));
+            const invalid = () => callback(new Error(i18n.global.t('website.wafRedirectUrlInvalid')));
+            // 后端按字节数校验长度，TextEncoder 给出 UTF-8 字节数，避免中文长 URL
+            // 前端放行、后端 400。
+            if (new TextEncoder().encode(value).length > 2048 || /[\x00-\x1f\x7f \\]/.test(value)) {
+                return invalid();
+            }
+            if (/^https?:\/\//i.test(value)) {
+                try {
+                    const u = new URL(value);
+                    // 空 userinfo（https://@a.test/）在 Go 侧 url.Parse 会得到非 nil
+                    // Userinfo 被拒；port "0" 后端同样拒绝，这里保持一致。
+                    if (!u.hostname || u.username !== '' || u.password !== '' || u.port === '0') {
+                        return invalid();
+                    }
+                } catch {
+                    return invalid();
+                }
+                return callback();
+            }
+            if (value.startsWith('/') && !value.startsWith('//')) return callback();
+            return invalid();
         },
         trigger: 'blur',
     },
@@ -243,6 +309,11 @@ const acceptParams = (params: { websiteId: number; rule: any; ipGroups?: any[] }
         // 后端 update 无条件写 rule.Remark = req.Remark，不回填会把原备注抹掉。
         remark: params.rule?.remark || '',
     });
+    // 记录打开抽屉时的原始动作/维度：allow 的可伪造维度豁免只对存量规则生效。
+    originalAction.value = form.action;
+    originalMatchType.value = form.matchType;
+    originalMatchValue.value = form.matchValue;
+    forgeableHint.value = '';
     drawerVisible.value = true;
 };
 const emit = defineEmits(['reload']);
@@ -258,11 +329,16 @@ const onSubmit = () => {
         if (form.action !== 'allow') {
             form.keepInspecting = false;
         }
-        // 新建 allow 规则时若还停在可伪造维度（ua/referer/header/cookie），
-        // 保存会被后端拒绝，这里回退到 ip。编辑态不动：存量 allow+ua 规则
-        // 后端是豁免的，改成 ip 反而会把「按 UA 放行」变成「放行整个 IP」。
-        if (!isEdit.value && form.action === 'allow' && FORGEABLE_MATCH_TYPES.includes(form.matchType)) {
-            form.matchType = 'ip';
+        // 兜底：allow 规则不允许可伪造维度 / 引用可伪造变量的 expr
+        //（编辑存量 allow 且匹配条件完全未变除外）。watch 已在切换动作时
+        // 可见地重置，这里防止绕过或直接提交旧值；重置后用户重新填写即可保存。
+        if (
+            form.action === 'allow' &&
+            (FORGEABLE_MATCH_TYPES.includes(form.matchType) || exprUsesForgeableVar()) &&
+            !keepLegacyForgeable()
+        ) {
+            resetForgeableDimension();
+            return;
         }
         // redirectUrl 只对 redirect 有意义；切换动作时清掉，避免旧目标残留在库里。
         if (form.action !== 'redirect') {

@@ -556,13 +556,15 @@ func validateRuleMatchValue(matchType, matchValue string) error {
 		if err := validateIPGroupName(matchValue); err != nil {
 			return err
 		}
-		// 引用不存在的组：数据面在 rules.json 里查不到键只能放行，规则等于没配。
+		// 导出器只输出 enabled 的组；引用不存在或被禁用的组，数据面在
+		// rules.json 里查不到键只能放行，规则等于没配（deny 静默失效、
+		// allow 继续误伤正常流量）。校验条件必须与导出语义对齐。
 		var count int64
-		if err := global.DB.Model(&model.WAFIPGroup{}).Where("name = ?", matchValue).Count(&count).Error; err != nil {
+		if err := global.DB.Model(&model.WAFIPGroup{}).Where("name = ? AND enabled = ?", matchValue, true).Count(&count).Error; err != nil {
 			return fmt.Errorf("check ip group %q: %w", matchValue, err)
 		}
 		if count == 0 {
-			return fmt.Errorf("ip group %q does not exist", matchValue)
+			return fmt.Errorf("ip group %q does not exist or is disabled", matchValue)
 		}
 	case "expr":
 		return validateWAFExpr(matchValue)
@@ -578,11 +580,51 @@ func validateRuleMatchValue(matchType, matchValue string) error {
 // 把它们用在 allow 规则上等于把「伪造一个 User-Agent」变成通行证：攻击者
 // 只要带上下载来的浏览器 UA 就命中白名单，后续语义检测全部跳过。deny/log
 // 规则用这些维度没有问题（伪造只会增加被拦的概率），所以只限制 allow。
+// method 同样由客户端决定（GET/POST 随意构造），且 allow 命中会跳过全部
+// 检测，必须与 UA 一起禁掉。
 var wafForgeableMatchTypes = map[string]bool{
 	"ua":      true,
 	"referer": true,
 	"cookie":  true,
 	"header":  true,
+	"method":  true,
+}
+
+// expr 里同样可以引用这些变量。只按 matchType 拉黑名单的话，写一条
+// `ua contains "Mozilla"` 的 allow + expr 规则就能把整个限制架空。
+var wafExprForgeableVars = map[string]bool{
+	"ua": true, "referer": true, "cookie": true, "method": true,
+}
+
+// wafExprWords 提取表达式里引号之外的 word，用于判断 allow + expr 是否
+// 引用了客户端可伪造的变量。与 validateWAFExpr 的词法约定保持一致。
+func wafExprWords(expr string) []string {
+	var words []string
+	for i := 0; i < len(expr); {
+		c := expr[i]
+		if c == '"' || c == '\'' {
+			quote := c
+			i++
+			for i < len(expr) && expr[i] != quote {
+				i++
+			}
+			if i < len(expr) {
+				i++
+			}
+			continue
+		}
+		if isWAFExprWordByte(c) {
+			j := i
+			for j < len(expr) && isWAFExprWordByte(expr[j]) {
+				j++
+			}
+			words = append(words, expr[i:j])
+			i = j
+			continue
+		}
+		i++
+	}
+	return words
 }
 
 // validateAllowMatchType 拒绝「allow + 客户端可伪造维度」的组合。
@@ -594,6 +636,22 @@ func validateAllowMatchType(action, matchType string) error {
 		return nil
 	}
 	return fmt.Errorf("allow rule cannot match %q: the client controls this value and can forge it to bypass all detection; use ip, cidr, ip_group, geo or path instead", matchType)
+}
+
+// validateAllowRule 在维度黑名单之外，额外拦截 allow + expr 里的可伪造变量。
+// 误报加白内部生成的 expr（只含 ip / path）不受影响。
+func validateAllowRule(action, matchType, matchValue string) error {
+	if err := validateAllowMatchType(action, matchType); err != nil {
+		return err
+	}
+	if action == model.WAFActionAllow && matchType == "expr" {
+		for _, word := range wafExprWords(matchValue) {
+			if wafExprForgeableVars[word] {
+				return fmt.Errorf("allow + expr rule must not depend on client-forgeable variable %q; use ip, cidr, ip_group, geo or path instead", word)
+			}
+		}
+	}
+	return nil
 }
 
 // wafExprMaxLen 与数据面 expr.lua 的 _M.eval 长度上限保持一致。
@@ -636,8 +694,26 @@ func validateWAFRedirectURL(action, target string) error {
 	}
 	lower := strings.ToLower(target)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		if _, err := url.Parse(target); err != nil {
-			return fmt.Errorf("redirectUrl is not a valid URL: %w", err)
+		parsed, err := url.Parse(target)
+		// 不带 %w 包装原始错误：url.Error 的文本含完整 URL，可能带敏感查询串。
+		if err != nil {
+			return fmt.Errorf("redirectUrl is not a valid URL")
+		}
+		if parsed.Host == "" {
+			return fmt.Errorf("redirectUrl is missing a host")
+		}
+		// http://trusted.example.com@evil.com/ 的真实目标是 evil.com，
+		// 但配置框里看起来像可信域 —— 现成的钓鱼手法，绝对地址一律拒绝。
+		if parsed.User != nil {
+			return fmt.Errorf("redirectUrl must not contain userinfo")
+		}
+		// url.Parse 不校验端口范围：http://a.test:99999/ 能通过解析，
+		// 但浏览器会直接拒绝这个 Location。
+		if p := parsed.Port(); p != "" {
+			port, convErr := strconv.Atoi(p)
+			if convErr != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("redirectUrl has an invalid port")
+			}
 		}
 		return nil
 	}
@@ -697,12 +773,16 @@ func validateWAFExpr(expr string) error {
 		case ' ', '\t', ',':
 			i++
 		default:
-			// 引号外只接受 word 字符（字母/数字/下划线/点），与 Lua 的 [%w_.] 对齐。
-			if isWAFExprWordByte(c) {
-				i++
-				continue
+			// Lua 的 tokenize 要求 word 以 [%a_] 开头：`1abc eq "x"`、
+			// `.foo eq "x"` 会直接返回 nil，规则保存成功却永不命中。
+			// 这里区分词首与词内，与数据面 expr.lua 保持一致。
+			if !isWAFExprWordStart(c) {
+				return fmt.Errorf("expr contains invalid character %q at byte %d", c, i)
 			}
-			return fmt.Errorf("expr contains invalid character %q at byte %d", c, i)
+			for i < len(expr) && isWAFExprWordByte(expr[i]) {
+				i++
+			}
+			continue
 		}
 	}
 	if parenDepth != 0 {
@@ -712,6 +792,11 @@ func validateWAFExpr(expr string) error {
 		return fmt.Errorf("expr has unbalanced brackets")
 	}
 	return nil
+}
+
+// 词首集合对应 expr.lua tokenize 的 [%a_]：点、数字不能开头。
+func isWAFExprWordStart(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func isWAFExprWordByte(c byte) bool {
@@ -890,7 +975,7 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 	if err := validateRuleMatchValue(req.MatchType, req.MatchValue); err != nil {
 		return err
 	}
-	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
+	if err := validateAllowRule(req.Action, req.MatchType, req.MatchValue); err != nil {
 		return err
 	}
 	if err := validateWAFRedirectURL(req.Action, req.RedirectURL); err != nil {
@@ -904,6 +989,12 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 		t := time.Now().Add(time.Duration(req.TTL) * time.Second)
 		expiresAt = &t
 	}
+	// 非 redirect 动作不落库 redirectUrl：避免把未校验的脏值（CRLF、
+	// javascript: 等）带进 rules.json，形成纵深防御缺口。
+	redirectURL := req.RedirectURL
+	if req.Action != model.WAFActionRedirect {
+		redirectURL = ""
+	}
 	rule := model.WAFRule{
 		Name: req.Name, Scope: req.Scope, WebsiteID: req.WebsiteID,
 		Priority: req.Priority, MatchType: req.MatchType, MatchValue: req.MatchValue,
@@ -911,7 +1002,7 @@ func (w WAFService) createRule(req request.WAFRuleCreate, source string) error {
 		ExpiresAt: expiresAt, Enabled: true,
 		Source: source, Remark: req.Remark,
 		KeepInspecting: req.KeepInspecting,
-		RedirectURL:    req.RedirectURL,
+		RedirectURL:    redirectURL,
 	}
 	if err := global.DB.Create(&rule).Error; err != nil {
 		return err
@@ -940,10 +1031,13 @@ func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
 			return err
 		}
 	}
-	// allow + 可伪造维度的存量规则：保持原组合时允许继续编辑其它字段，
-	// 只拒绝「改成 allow」或「改成可伪造维度」，避免升级后老规则无法维护。
-	if err := validateAllowMatchType(req.Action, req.MatchType); err != nil {
-		if !(original.Action == model.WAFActionAllow && original.MatchType == req.MatchType) {
+	// allow + 可伪造维度 / allow + expr 引用可伪造变量的存量规则：
+	// 只有「匹配条件完全没动」时才豁免，允许继续编辑备注/优先级等字段；
+	// 一旦改了 action 或匹配条件就做全量校验，避免升级后老规则成为绕过入口。
+	legacyAllow := original.Action == model.WAFActionAllow &&
+		original.MatchType == req.MatchType && original.MatchValue == req.MatchValue
+	if err := validateAllowRule(req.Action, req.MatchType, req.MatchValue); err != nil {
+		if !legacyAllow {
 			return err
 		}
 	}
@@ -956,7 +1050,12 @@ func (w WAFService) UpdateRule(req request.WAFRuleUpdate) error {
 	rule.MatchValue = req.MatchValue
 	rule.MatchOp = req.MatchOp
 	rule.Action = req.Action
-	rule.RedirectURL = req.RedirectURL
+	// 非 redirect 动作清空该字段，避免历史残留值被原样导出到 rules.json。
+	if req.Action == model.WAFActionRedirect {
+		rule.RedirectURL = req.RedirectURL
+	} else {
+		rule.RedirectURL = ""
+	}
 	rule.Enabled = req.Enabled
 	rule.Remark = req.Remark
 	rule.KeepInspecting = req.KeepInspecting
@@ -1180,24 +1279,35 @@ func settingValue(key, fallback string) string {
 	return fallback
 }
 
-// webhookSecretFromSetting 读取加签密钥：新写入的是密文，但必须兼容历史明文。
-//
-// 解密失败（或 StringDecrypt 因 recover 返回空串）时按明文回退 —— 升级上来的
-// 机器上旧值是明文存的，用户没重新粘贴过密钥，直接当密文解会让旧配置突然失效。
+// wafWebhookSecretPrefix 标记「这是本版本写入的密文」。
+// 没有前缀的值一律按历史明文处理：否则 EncryptKey 变更 / 丢失导致解密失败时，
+// 密文会被原样当成 HMAC 密钥，所有加签告警静默失效，而面板仍显示 secretSet。
+const wafWebhookSecretPrefix = "enc:v1:"
+
+// webhookSecretFromSetting 读取加签密钥：带前缀的是密文，其余是历史明文。
+// 密文解不开时返回空串并记 ERR，绝不用密文原文当密钥。
 func webhookSecretFromSetting() string {
 	stored := settingValue("WAFWebhookSecret", "")
 	if stored == "" {
 		return ""
 	}
-	plain, err := encrypt.StringDecrypt(stored)
+	if !strings.HasPrefix(stored, wafWebhookSecretPrefix) {
+		return stored // 升级前写入的明文
+	}
+	plain, err := encrypt.StringDecrypt(strings.TrimPrefix(stored, wafWebhookSecretPrefix))
 	if err != nil || plain == "" {
-		return stored
+		if global.LOG != nil {
+			global.LOG.Errorf("[waf] cannot decrypt WAFWebhookSecret; signing is disabled, please re-enter the secret")
+		}
+		return ""
 	}
 	return plain
 }
 
 func (w WAFService) GetWebhookSetting() (map[string]interface{}, error) {
-	secret := settingValue("WAFWebhookSecret", "")
+	// 用「能否解密出密钥」而不是「DB 里有没有值」判断：密文解不开时
+	// 管理员应看到「未设置」并被提示重新粘贴，而不是以为配置仍然有效。
+	secret := webhookSecretFromSetting()
 	enabled := settingValue("WAFWebhookEnable", "false")
 	res := map[string]interface{}{
 		"enable":   enabled == "true" || enabled == "enable",
@@ -1304,7 +1414,7 @@ func (w WAFService) UpdateWebhookSetting(req request.WAFWebhookUpdate) error {
 		if err != nil {
 			return err
 		}
-		values["WAFWebhookSecret"] = enc
+		values["WAFWebhookSecret"] = wafWebhookSecretPrefix + enc
 	}
 	for key, value := range values {
 		var item model.Setting
@@ -1404,9 +1514,14 @@ func wafLogOrder(req request.WAFLogSearch) string {
 // （单引号在表格里不可见），再做引号转义与包裹。只用于 CSV 分支，JSON 分支不变。
 func csvCell(s string) string {
 	if s != "" {
-		first := s[0]
-		if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
-			s = "'" + s
+		// 表格软件会先 trim 前导空白再判断是否公式：`  =HYPERLINK(...)`
+		// 同样会被执行，只看 s[0] 会漏掉这类变体。
+		trimmed := strings.TrimLeft(s, " \t\r\n")
+		if trimmed != "" {
+			first := trimmed[0]
+			if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+				s = "'" + s
+			}
 		}
 	}
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
@@ -1493,7 +1608,11 @@ func (w WAFService) MarkFalsePositive(req request.WAFFalsePositiveOp) error {
 		// 错误交管理员手工建规则，绝不静默放宽到整 IP。
 		return fmt.Errorf("false positive log %d has no request path; refusing to allow the whole IP, please create a path-scoped rule manually", log.ID)
 	} else if log.Path != "" && log.IP == "" {
-		matchType, matchValue = "path", log.Path
+		// 日志缺 IP（采集异常 / 旧数据 / 脱敏）时若降级成 allow + path，
+		// 该路径会在 TTL 内对所有来源 IP 关闭拦截（KeepInspecting 只记不拦），
+		// 覆盖面比刚禁掉的「整 IP 放行」还宽，且管理员以为只放行了这一条
+		// 误报。与其它无法精确表达作用域的分支保持一致：明确报错，交人工建规则。
+		return fmt.Errorf("false positive log %d has no client IP; refusing to create a path-only allow rule, please create the rule manually", log.ID)
 	}
 	if matchValue == "" {
 		return fmt.Errorf("log has no path or IP for temporary allow rule")
@@ -1599,11 +1718,39 @@ func (w WAFService) CleanExpiredLogs() {
 var (
 	// 参考 files.MaxReadFileSize 的 io.LimitReader 写法，但按 WAF 场景取更小的上限。
 	wafIngestMaxFileSize = int64(64 * 1024 * 1024)
-	// 单行 JSON 上限：超过即判为异常，bufio.Scanner 返回 ErrTooLong 而非无限扩张缓冲区。
+	// 单行 JSON 上限：超过即丢弃该行，读取时按这个上限钳住峰值内存。
 	wafIngestMaxLineSize = 1024 * 1024
 	// 单轮最多入库条数，防止数据面异常刷事件把 DB 与内存写爆。
 	wafIngestMaxEntries = 200000
 )
+
+// readIngestLine 有界地读取一行（含结尾换行）。
+//
+// bufio.Reader.ReadBytes 会把整行读进内存；一个不带换行的超长字段能把
+// 几十 MB 一次性读进来，让 wafIngestMaxLineSize 从事前硬上限退化成事后判断。
+// 这里用 ReadSlice 分块累积，累计超过 maxLine 就丢弃整行并跳到下一个换行，
+// 峰值内存始终钳在 maxLine 量级。n 是实际消费的字节数（含被丢弃部分），
+// 供上层按字节上限推进。
+func readIngestLine(br *bufio.Reader, maxLine int) (line []byte, n int64, err error, tooLong bool) {
+	var buf []byte
+	for {
+		chunk, e := br.ReadSlice('\n')
+		n += int64(len(chunk))
+		if len(buf)+len(chunk) > maxLine {
+			tooLong = true
+		}
+		if !tooLong {
+			buf = append(buf, chunk...)
+		}
+		if e == bufio.ErrBufferFull {
+			continue
+		}
+		if tooLong {
+			return nil, n, e, true
+		}
+		return buf, n, e, false
+	}
+}
 
 // IngestLogs 从数据面缓冲文件批量入库并轮转
 func (w WAFService) IngestLogs() {
@@ -1652,62 +1799,135 @@ func (w WAFService) IngestLogs() {
 	}
 	defer f.Close()
 
-	// 文件大小上限：先探测给出告警，读取量再用 LimitReader 钳死（参考 file.go 的写法）。
+	// 文件大小上限：先探测给出告警，读取量再按字节钳死（参考 file.go 的写法）。
 	if st, statErr := f.Stat(); statErr == nil && st.Size() > wafIngestMaxFileSize {
 		if global.LOG != nil {
-			global.LOG.Warnf("[waf] ingest buffer %s is %d bytes, exceeds cap %d; truncating this round", tmpPath, st.Size(), wafIngestMaxFileSize)
+			global.LOG.Warnf("[waf] ingest buffer %s is %d bytes, exceeds cap %d; remaining lines are kept for the next round", tmpPath, st.Size(), wafIngestMaxFileSize)
 		}
 	}
 
-	// 流式按行扫描：LimitReader 钳住本轮总字节数，scanner.Buffer 钳住单行长度，
-	// 两者一起把峰值内存限制在常量上限内，不再整文件 ReadFile + strings.Split。
-	scanner := bufio.NewScanner(io.LimitReader(f, wafIngestMaxFileSize))
-	scanner.Buffer(make([]byte, 64*1024), wafIngestMaxLineSize)
+	// 逐行流式读取。这里用 bufio.Reader 而不是 Scanner：达到上限时必须能把
+	// 「尚未消费的原始字节」写回 .collecting 供下一轮继续，Scanner 的预读缓冲
+	// 无法还原这部分数据，旧实现会直接把整批剩余日志永久丢弃。
+	// bufio.Reader:WriteTo 能把内部缓冲 + 底层文件剩余一次性写出，正好够用。
+	br := bufio.NewReader(f)
 	var logs []model.WAFLog
-	hitEntryCap := false
-	for scanner.Scan() {
-		if len(logs) >= wafIngestMaxEntries {
-			hitEntryCap = true // 确实还有未消费的行被截断，才值得告警
+	var consumed int64
+	var pending []byte // 触发上限 / 读错误时未解析的原始字节
+	var scanErr error
+	truncated := false
+	for {
+		line, n, readErr, tooLong := readIngestLine(br, wafIngestMaxLineSize)
+		consumed += n
+		if tooLong {
+			// 单行异常：丢弃这一行并记 WARN，且不写回，否则下一轮会撞上
+			// 同一行无限重试。
+			if global.LOG != nil {
+				global.LOG.Warnf("[waf] ingest buffer skipped an overlong line (%d bytes)", n)
+			}
+			if readErr != nil && readErr != io.EOF {
+				scanErr = readErr
+			}
+			if readErr != nil {
+				break
+			}
+			continue
+		}
+		// 在处理当前行之前判断上限：pending 必须是完整、未解析的一行。
+		// 字节上限要求本轮至少推进过一行，否则「一行就超过字节预算」会
+		// 导致每轮都写回同一行、永远无法收敛。
+		if len(logs) >= wafIngestMaxEntries || (consumed > wafIngestMaxFileSize && len(logs) > 0) {
+			truncated = true
+			pending = line
 			break
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		if readErr != nil && readErr != io.EOF {
+			// 底层读错误：把已读到的部分行一并写回，避免这一截内容丢失。
+			scanErr = readErr
+			pending = line
+			break
 		}
-		var raw map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &raw); err != nil {
-			continue
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			var raw map[string]interface{}
+			if err := json.Unmarshal([]byte(trimmed), &raw); err == nil {
+				log := model.WAFLog{}
+				log.WebsiteID = toUint(raw["websiteId"])
+				log.WebsiteName = toString(raw["websiteName"])
+				log.RuleID = toString(raw["ruleId"])
+				log.RuleName = toString(raw["ruleName"])
+				log.Layer = toString(raw["layer"])
+				log.AttackType = toString(raw["attackType"])
+				log.Action = toString(raw["action"])
+				log.IP = toString(raw["ip"])
+				log.Method = toString(raw["method"])
+				log.Path = toString(raw["path"])
+				log.Query = toString(raw["query"])
+				log.UserAgent = toString(raw["userAgent"])
+				log.Detail = toString(raw["detail"])
+				log.RequestBody = toString(raw["requestBody"])
+				log.DurationMs = toFloat(raw["durationMs"])
+				if ts, ok := raw["time"].(float64); ok {
+					log.CreatedAt = time.Unix(int64(ts), 0)
+				}
+				logs = append(logs, log)
+			}
 		}
-		log := model.WAFLog{}
-		log.WebsiteID = toUint(raw["websiteId"])
-		log.WebsiteName = toString(raw["websiteName"])
-		log.RuleID = toString(raw["ruleId"])
-		log.RuleName = toString(raw["ruleName"])
-		log.Layer = toString(raw["layer"])
-		log.AttackType = toString(raw["attackType"])
-		log.Action = toString(raw["action"])
-		log.IP = toString(raw["ip"])
-		log.Method = toString(raw["method"])
-		log.Path = toString(raw["path"])
-		log.Query = toString(raw["query"])
-		log.UserAgent = toString(raw["userAgent"])
-		log.Detail = toString(raw["detail"])
-		log.RequestBody = toString(raw["requestBody"])
-		log.DurationMs = toFloat(raw["durationMs"])
-		if ts, ok := raw["time"].(float64); ok {
-			log.CreatedAt = time.Unix(int64(ts), 0)
+		if readErr != nil { // io.EOF
+			break
 		}
-		logs = append(logs, log)
 	}
-	if scanErr := scanner.Err(); scanErr != nil {
-		// 单行超长（bufio.ErrTooLong）或底层读错误：记 WARN，已解析的部分照常入库。
+	if scanErr != nil {
 		if global.LOG != nil {
-			global.LOG.Warnf("[waf] ingest buffer scan stopped (%v); ingested %d logs from a truncated batch", scanErr, len(logs))
+			global.LOG.Warnf("[waf] ingest buffer scan stopped (%v); ingested %d logs, remaining bytes are kept", scanErr, len(logs))
 		}
-	} else if hitEntryCap {
+	} else if truncated {
 		if global.LOG != nil {
-			global.LOG.Warnf("[waf] ingest buffer hit max entries %d; remaining lines are dropped", wafIngestMaxEntries)
+			global.LOG.Warnf("[waf] ingest buffer hit %d entries / %d bytes; remaining lines are kept for the next round", wafIngestMaxEntries, wafIngestMaxFileSize)
 		}
+	}
+
+	// 有剩余就先准备一个残片文件；等 DB 结果确定后再决定是覆盖 .collecting
+	//（只留剩余）还是整个删除。任何一步写失败都必须保留完整的原始批次：
+	// 绝不能用残缺文件覆盖它，也绝不能落到「删除整批」的分支。
+	remainPath := tmpPath + ".remain"
+	hasRemainder := truncated || scanErr != nil
+	keepWholeBatch := false
+	if hasRemainder {
+		rf, createErr := os.OpenFile(remainPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if createErr != nil {
+			if global.LOG != nil {
+				global.LOG.Errorf("[waf] cannot create remainder file %s: %v; keeping the whole batch for retry", remainPath, createErr)
+			}
+			keepWholeBatch = true
+			_ = os.Remove(remainPath)
+		} else {
+			var writeErr error
+			if len(pending) > 0 {
+				if _, err := rf.Write(pending); err != nil {
+					writeErr = err
+				}
+			}
+			if writeErr == nil {
+				if _, err := br.WriteTo(rf); err != nil {
+					writeErr = err
+				}
+			}
+			if closeErr := rf.Close(); closeErr != nil && writeErr == nil {
+				writeErr = closeErr
+			}
+			if writeErr != nil {
+				if global.LOG != nil {
+					global.LOG.Errorf("[waf] cannot write ingest remainder %s: %v; keeping the whole batch for retry", remainPath, writeErr)
+				}
+				keepWholeBatch = true
+				_ = os.Remove(remainPath)
+			}
+		}
+	}
+	if keepWholeBatch {
+		// 不入库、不删除：完整的 .collecting 留到下一轮整批重试。
+		return
 	}
 
 	enrichWAFWebsiteNames(logs)
@@ -1723,11 +1943,24 @@ func (w WAFService) IngestLogs() {
 			if global.LOG != nil {
 				global.LOG.Errorf("[waf] ingest logs failed (batch kept for retry): %v", err)
 			}
-			return // 保留 .collecting，下一轮优先重试
+			_ = os.Remove(remainPath)
+			return // 保留完整 .collecting，下一轮优先重试
 		}
 		w.pushWebhooks(logs)
 		w.pushReports(logs)
 	}
+	if hasRemainder {
+		// 已入库的部分不再重试，只保留未消费的行。
+		if err := os.Rename(remainPath, tmpPath); err != nil {
+			if global.LOG != nil {
+				global.LOG.Errorf("[waf] cannot keep ingest remainder %s: %v; whole batch will be retried", remainPath, err)
+			}
+			_ = os.Remove(remainPath)
+			return
+		}
+		return // ingested 保持 false：.collecting 里还有数据
+	}
+	_ = os.Remove(remainPath)
 	ingested = true
 }
 
@@ -1822,10 +2055,15 @@ func wafWebhookOptions() (webhook_sender.Options, bool) {
 	if opts.AuthType == "" {
 		opts.AuthType = webhook_sender.AuthNone
 	}
-	// 认证方式被改过、但密钥已经被清掉时，别让每条消息都发一次失败请求。
-	// 数据面还在正常拦，通知配置坏了只影响告警，不该把日志刷成滚屏。
+	// 声明加签却拿不到密钥（密文解密失败 / EncryptKey 变更 / 密钥被清）：
+	// 绝不能静默降级成无认证外发 —— 那等于把「配置坏了」变成「悄悄发出
+	// 未签名告警」，接收端不强校验时伪造者也能发。直接停止外发并记 ERR，
+	// 让管理员重新粘贴密钥；数据面拦截不受影响。
 	if opts.AuthType == webhook_sender.AuthSign && opts.Secret == "" {
-		opts.AuthType = webhook_sender.AuthNone
+		if global.LOG != nil {
+			global.LOG.Errorf("[waf] webhook signing is configured but the secret is unavailable; notifications are disabled until the secret is re-entered")
+		}
+		return opts, false
 	}
 	enabled := settingValue("WAFWebhookEnable", "false")
 	return opts, (enabled == "true" || enabled == "enable") && opts.URL != ""

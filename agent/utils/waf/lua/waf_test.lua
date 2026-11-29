@@ -137,6 +137,11 @@ local function new_dict()
             return current
         end,
         delete = function(_, k) T.dict_store[k] = nil end,
+        -- 生产 OpenResty 字典提供容量/回收 API。stub 给一个「空间充足」的
+        -- 默认值，让 maybe_reclaim 的低水位分支不会在每条用例里被触发。
+        free_space = function(_) return 1024 * 1024 end,
+        capacity = function(_) return 2 * 1024 * 1024 end,
+        flush_expired = function(_, n) return n or 0 end,
     }
 end
 
@@ -3360,6 +3365,74 @@ do
     check("普通桶第 2 次", cc.check(conf, 1) == nil)
     check("普通桶第 3 次", cc.check(conf, 1) == nil)
     check("普通桶仍按原阈值拦截", cc.check(conf, 1) == "deny")
+end
+
+-- ==================== 第二轮复核回归 ====================
+
+-- 层内 log（仅监控）不能吞掉同层的 deny/challenge/redirect。
+-- 层间已在 P2-1 修过，这里补层内与 compiled 快表两条路径。
+rules_scenario("层内 log 不吞同层 deny", {global = {rules = {
+    {id = 1, name = "lg", priority = 5, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true},
+    {id = 2, name = "dn", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "deny", enabled = true},
+}}}, base_dims, function(res) return res and res.action == "deny" and res.rule.name == "dn" end)
+
+rules_scenario("层内 log 不吞同层 challenge", {global = {rules = {
+    {id = 1, name = "lg", priority = 1, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true},
+    {id = 2, name = "ch", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "challenge", enabled = true},
+}}}, base_dims, function(res) return res and res.action == "challenge" and res.rule.name == "ch" end)
+
+rules_scenario("compiled log 不吞慢表 deny", {global = {
+    rules = {{id = 2, name = "dn", priority = 10, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "deny", enabled = true}},
+    compiled = {ip = {["1.2.3.4"] = {id = 1, name = "fast-log", priority = 1, action = "log"}}},
+}}, base_dims, function(res) return res and res.action == "deny" and res.rule.name == "dn" end)
+
+rules_scenario("慢表 log 不吞 compiled deny", {global = {
+    rules = {{id = 2, name = "lg", priority = 1, match_type = "ip", match_value = "1.2.3.4", match_op = "exact", action = "log", enabled = true}},
+    compiled = {ip = {["1.2.3.4"] = {id = 1, name = "fast-deny", priority = 10, action = "deny"}}},
+}}, base_dims, function(res) return res and res.action == "deny" and res.rule.name == "fast-deny" end)
+
+-- load_failure 必须跨 worker 一致：故障状态发布到共享字典后，
+-- 未参与文件读取的 worker 也要立刻 fail-closed，而不是静默放行。
+do
+    reset_state()
+    reset_modules()
+    local rules = package.loaded["waf.rules"]
+    ngx.shared.waf_dict:set("waf:rules:load_failure", "corrupt")
+    check("load_failure 跨 worker 从共享字典读取", rules.load_failure() == "corrupt")
+    ngx.shared.waf_dict:delete("waf:rules:load_failure")
+    check("故障清除后 load_failure 为空", rules.load_failure() == nil)
+end
+
+-- 缺少 $waf_challenge_secret 时不能签发永远验不过的 cookie（否则无限 reload）。
+do
+    reset_state()
+    reset_modules()
+    local challenge = package.loaded["waf.challenge"]
+    T.vars.waf_challenge_secret = ""
+    T.vars.remote_addr = "1.2.3.4"
+    T.vars.host = "a.test"
+    pcall(function() challenge.respond() end)
+    check("challenge secret 为空时返回 503 且不签发 cookie",
+        T.exited == 503 and (T.resp_headers == nil or T.resp_headers["Set-Cookie"] == nil))
+end
+
+-- 降级表满时不能整体清空（那会把攻击者自己的计数归零，等于「填满即重置配额」）。
+do
+    reset_state()
+    reset_modules()
+    local cc = package.loaded["waf.cc"]
+    ngx.shared.waf_cc_dict = nil
+    ngx.shared.waf_dict = nil
+    T.now = 1000
+    local conf = {limit = 2, window = 60, action = "deny"}
+    T.vars.remote_addr = "1.1.1.1"
+    cc.check(conf, 1); cc.check(conf, 1); cc.check(conf, 1)
+    for i = 1, 2100 do
+        T.vars.remote_addr = "10.0." .. math.floor(i / 256) .. "." .. (i % 256)
+        cc.check(conf, 1)
+    end
+    T.vars.remote_addr = "1.1.1.1"
+    check("降级表满不清空已有计数", cc.check(conf, 1) == "deny")
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))
