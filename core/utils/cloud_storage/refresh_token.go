@@ -8,10 +8,16 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/3panel-dev/3panel/core/global"
 	"github.com/go-resty/resty/v2"
 )
+
+// tokenRequestTimeout 是令牌刷新请求的整体超时。
+// 令牌刷新是短小的 JSON 交换，30s 足以覆盖跨境网络抖动；
+// 超时返回错误而非无限挂起，避免 cron/API 调用方协程永久阻塞。
+const tokenRequestTimeout = 30 * time.Second
 
 func loadParamFromVars(key string, vars map[string]interface{}) string {
 	if _, ok := vars[key]; !ok {
@@ -34,7 +40,7 @@ func RefreshALIToken(varMap map[string]interface{}) (string, error) {
 	if len(refresh_token) == 0 {
 		return "", errors.New("no such refresh token find in db")
 	}
-	client := resty.New()
+	client := resty.New().SetTimeout(tokenRequestTimeout)
 	data := map[string]interface{}{
 		"grant_type":    "refresh_token",
 		"refresh_token": refresh_token,
@@ -71,7 +77,7 @@ func RefreshToken(grantType string, tokenType string, varMap map[string]interfac
 		data.Set("code", loadParamFromVars("code", varMap))
 	}
 	data.Set("redirect_uri", loadParamFromVars("redirect_uri", varMap))
-	client := &http.Client{}
+	client := &http.Client{Timeout: tokenRequestTimeout}
 	defer client.CloseIdleConnections()
 	url := "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 	if isCN == "true" {
