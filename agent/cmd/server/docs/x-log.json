@@ -2938,7 +2938,7 @@
 		"formatZH": "创建 WAF 规则 [name] [action]",
 		"formatEN": "Create WAF rule [name] [action]"
 	},
-	"/waf/rules/:id": {
+	"/waf/rules/:id [delete]": {
 		"bodyKeys": [],
 		"paramKeys": [],
 		"beforeFunctions": [],
