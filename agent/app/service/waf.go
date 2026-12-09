@@ -394,12 +394,6 @@ func (w WAFService) SyncRules() error {
 		})
 }
 
-func (w WAFService) loadAllRules() []model.WAFRule {
-	var rules []model.WAFRule
-	_ = global.DB.Where("enabled = ?", true).Order("priority asc").Find(&rules).Error
-	return rules
-}
-
 func (w WAFService) syncDataPlane() error {
 	if w.syncRulesFn != nil {
 		return w.syncRulesFn()

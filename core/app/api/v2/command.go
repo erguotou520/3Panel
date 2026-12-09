@@ -8,7 +8,6 @@ import (
 
 	"github.com/3panel-dev/3panel/core/app/api/v2/helper"
 	"github.com/3panel-dev/3panel/core/app/dto"
-	"github.com/3panel-dev/3panel/core/app/repo"
 	"github.com/gin-gonic/gin"
 )
 
@@ -30,14 +29,22 @@ func (b *BaseApi) UploadCommandCsv(c *gin.Context) {
 		helper.BadRequest(c, errors.New("no such files"))
 		return
 	}
-	uploadFile, _ := files[0].Open()
+	uploadFile, err := files[0].Open()
+	if err != nil {
+		helper.BadRequest(c, err)
+		return
+	}
+	defer uploadFile.Close()
 	reader := csv.NewReader(uploadFile)
 	if _, err := reader.Read(); err != nil {
 		helper.BadRequest(c, fmt.Errorf("read title failed, err: %v", err))
 		return
 	}
-	groupRepo := repo.NewIGroupRepo()
-	group, _ := groupRepo.Get(repo.WithByType("command"), groupRepo.WithByDefault(true))
+	group, err := commandService.GetDefaultGroup()
+	if err != nil {
+		helper.InternalServer(c, err)
+		return
+	}
 	var commands []dto.CommandInfo
 	for {
 		record, err := reader.Read()
@@ -91,8 +98,11 @@ func (b *BaseApi) ImportCommands(c *gin.Context) {
 		return
 	}
 
-	groupRepo := repo.NewIGroupRepo()
-	group, _ := groupRepo.Get(repo.WithByType("command"), groupRepo.WithByDefault(true))
+	group, err := commandService.GetDefaultGroup()
+	if err != nil {
+		helper.InternalServer(c, err)
+		return
+	}
 	for _, item := range req.Items {
 		if item.GroupID == 0 {
 			item.GroupID = group.ID

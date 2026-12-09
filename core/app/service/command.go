@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/3panel-dev/3panel/core/app/dto"
+	"github.com/3panel-dev/3panel/core/app/model"
 	"github.com/3panel-dev/3panel/core/app/repo"
 	"github.com/3panel-dev/3panel/core/buserr"
 	"github.com/3panel-dev/3panel/core/constant"
@@ -26,10 +27,26 @@ type ICommandService interface {
 	Delete(ids []uint) error
 
 	Export() (string, error)
+
+	// GetDefaultGroup 返回 command 类型的默认分组，
+	// 供上传/导入命令时补齐 GroupID/GroupBelong，避免 API 层直连 repo。
+	GetDefaultGroup() (model.Group, error)
 }
 
 func NewICommandService() ICommandService {
 	return &CommandService{}
+}
+
+// GetDefaultGroup 返回 command 类型的默认分组
+//
+// 供 API 层在上传/导入命令时补齐 GroupID/GroupBelong，避免 API 层直连 repo。
+// 无默认分组时返回 gorm.ErrRecordNotFound，由 API 层按错误处理。
+func (u *CommandService) GetDefaultGroup() (model.Group, error) {
+	group, err := groupRepo.Get(repo.WithByType("command"), groupRepo.WithByDefault(true))
+	if err != nil {
+		return model.Group{}, err
+	}
+	return group, nil
 }
 
 func (u *CommandService) List(req dto.OperateByType) ([]dto.CommandInfo, error) {
