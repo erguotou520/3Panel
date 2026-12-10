@@ -256,7 +256,7 @@ func (g *googleDriveClient) handleDownload(urlItem string, target string) error 
 		return err
 	}
 	req.Header.Add("Authorization", "Bearer "+g.accessToken)
-	client := &http.Client{}
+	client := newBoundedHTTPClient()
 	defer client.CloseIdleConnections()
 	response, err := client.Do(req)
 	if err != nil {

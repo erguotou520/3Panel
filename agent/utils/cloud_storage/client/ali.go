@@ -404,7 +404,7 @@ func (a aliClient) uploadPart(ctx context.Context, uri string, reader io.Reader)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{}
+	client := newBoundedHTTPClient()
 	defer client.CloseIdleConnections()
 	response, err := client.Do(req)
 	if err != nil {
@@ -430,7 +430,7 @@ func (a aliClient) handleDownload(uri string, target string) error {
 	req.Header.Add("Authorization", a.token)
 	req.Header.Add("origin", "https://www.aliyundrive.com")
 	req.Header.Add("referer", "https://www.aliyundrive.com/")
-	client := &http.Client{}
+	client := newBoundedHTTPClient()
 	defer client.CloseIdleConnections()
 	response, err := client.Do(req)
 	if err != nil {

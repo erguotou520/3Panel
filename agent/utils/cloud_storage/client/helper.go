@@ -3,7 +3,9 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/3panel-dev/3panel/agent/global"
 )
@@ -18,6 +20,18 @@ func (t deadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, err
 	}
 	return t.base.RoundTrip(req.Clone(t.ctx))
+}
+
+// newBoundedHTTPClient 返回带连接与响应头超时的客户端：
+// 零值 &http.Client{} 仅继承默认传输层的拨号/握手超时，服务端建连后
+// 长时间不响应会把调用方永久挂住。响应体读取不设限，大文件传输不受影响。
+func newBoundedHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: transport}
 }
 
 func loadParamFromVars(key string, vars map[string]interface{}) string {
