@@ -485,7 +485,7 @@ type tokenResp struct {
 }
 
 func loadToken(refresh_token string) (string, error) {
-	client := resty.New()
+	client := resty.New().SetTimeout(tokenRequestTimeout)
 	data := map[string]interface{}{
 		"grant_type":    "refresh_token",
 		"refresh_token": refresh_token,
@@ -514,7 +514,7 @@ func RefreshALIToken(varMap map[string]interface{}) (string, error) {
 	if len(refresh_token) == 0 {
 		return "", errors.New("no such refresh token find in db")
 	}
-	client := resty.New()
+	client := resty.New().SetTimeout(tokenRequestTimeout)
 	data := map[string]interface{}{
 		"grant_type":    "refresh_token",
 		"refresh_token": refresh_token,

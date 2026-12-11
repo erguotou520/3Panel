@@ -379,7 +379,9 @@ func RefreshToken(grantType string, tokenType string, varMap map[string]interfac
 		return "", fmt.Errorf("create access token request failed: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: tokenRequestTimeout}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("request access token failed: %w", err)
 	}

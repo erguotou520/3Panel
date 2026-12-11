@@ -10,6 +10,11 @@ import (
 	"github.com/3panel-dev/3panel/agent/global"
 )
 
+// tokenRequestTimeout 是令牌刷新请求的整体超时。
+// 令牌刷新是短小的 JSON 交换，30s 足以覆盖跨境网络抖动；
+// 超时返回错误而非无限挂起，避免 cron/API 调用方协程永久阻塞。
+const tokenRequestTimeout = 30 * time.Second
+
 type deadlineTransport struct {
 	ctx  context.Context
 	base http.RoundTripper

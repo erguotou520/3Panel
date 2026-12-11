@@ -403,7 +403,7 @@ type googleTokenRes struct {
 }
 
 func RefreshGoogleToken(grantType string, tokenType string, varMap map[string]interface{}) (string, error) {
-	client := resty.New()
+	client := resty.New().SetTimeout(tokenRequestTimeout)
 	data := map[string]interface{}{
 		"client_id":     loadParamFromVars("client_id", varMap),
 		"client_secret": loadParamFromVars("client_secret", varMap),
