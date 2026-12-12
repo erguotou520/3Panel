@@ -783,20 +783,28 @@ func createPemFile(website model.Website, websiteSSL model.WebsiteSSL) error {
 	privatePemFile := path.Join(configDir, "privkey.pem")
 
 	if !fileOp.Stat(fullChainFile) {
-		if err := fileOp.CreateFile(fullChainFile); err != nil {
+		if err := fileOp.CreateFileWithMode(fullChainFile, 0644); err != nil {
 			return err
 		}
 	}
 	if !fileOp.Stat(privatePemFile) {
-		if err := fileOp.CreateFile(privatePemFile); err != nil {
+		if err := fileOp.CreateFileWithMode(privatePemFile, 0600); err != nil {
 			return err
 		}
 	}
-
-	if err := fileOp.WriteFile(fullChainFile, strings.NewReader(websiteSSL.Pem), constant.DirPerm); err != nil {
+	// WriteFile 的 mode 参数只对新建文件生效，旧版本以 0644 落盘的私钥需在此主动收紧。
+	// nginx master（root）加载配置时读取私钥，0600 不影响站点运行。
+	if err := os.Chmod(fullChainFile, 0644); err != nil {
 		return err
 	}
-	if err := fileOp.WriteFile(privatePemFile, strings.NewReader(websiteSSL.PrivateKey), constant.DirPerm); err != nil {
+	if err := os.Chmod(privatePemFile, 0600); err != nil {
+		return err
+	}
+
+	if err := fileOp.WriteFile(fullChainFile, strings.NewReader(websiteSSL.Pem), 0644); err != nil {
+		return err
+	}
+	if err := fileOp.WriteFile(privatePemFile, strings.NewReader(websiteSSL.PrivateKey), 0600); err != nil {
 		return err
 	}
 	return nil
@@ -1350,7 +1358,13 @@ func saveCertificateFile(websiteSSL *model.WebsiteSSL, logger *log.Logger) {
 			pushErr error
 			MsgMap  = map[string]interface{}{"path": websiteSSL.Dir, "status": i18n.GetMsgByKey("Success")}
 		)
-		if pushErr = fileOp.SaveFile(path.Join(websiteSSL.Dir, "privkey.pem"), websiteSSL.PrivateKey, constant.FilePerm); pushErr != nil {
+		// 私钥 0600：推送目录可能位于 web 可访问路径，0644 会让任意本地用户读到私钥
+		if pushErr = fileOp.SaveFile(path.Join(websiteSSL.Dir, "privkey.pem"), websiteSSL.PrivateKey, 0600); pushErr != nil {
+			MsgMap["status"] = i18n.GetMsgByKey("Failed")
+			logger.Println(i18n.GetMsgWithMap("PushDirLog", MsgMap))
+			logger.Println("Push dir failed:" + pushErr.Error())
+		} else if pushErr = os.Chmod(path.Join(websiteSSL.Dir, "privkey.pem"), 0600); pushErr != nil {
+			// SaveFile 的 mode 仅对新建文件生效，存量 0644 需主动收紧
 			MsgMap["status"] = i18n.GetMsgByKey("Failed")
 			logger.Println(i18n.GetMsgWithMap("PushDirLog", MsgMap))
 			logger.Println("Push dir failed:" + pushErr.Error())

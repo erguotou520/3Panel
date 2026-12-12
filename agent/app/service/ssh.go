@@ -488,7 +488,11 @@ func (u *SSHService) CreateRootCert(req dto.RootCertOperate) error {
 	}
 
 	if req.Mode == "input" || req.Mode == "import" {
-		if err := os.WriteFile(privatePath, []byte(req.PrivateKey), constant.FilePerm); err != nil {
+		// 私钥 0600：WriteFile 的 mode 只对新建文件生效，存量 0644 需主动收紧
+		if err := os.WriteFile(privatePath, []byte(req.PrivateKey), 0600); err != nil {
+			return err
+		}
+		if err := os.Chmod(privatePath, 0600); err != nil {
 			return err
 		}
 		if err := os.WriteFile(publicPath, []byte(req.PublicKey), constant.FilePerm); err != nil {
@@ -562,7 +566,11 @@ func (u *SSHService) EditRootCert(req dto.RootCertOperate) error {
 	}
 	cert.PrivateKeyPath = fmt.Sprintf("%s/.ssh/%s", currentUser.HomeDir, req.Name)
 	cert.PublicKeyPath = fmt.Sprintf("%s/.ssh/%s.pub", currentUser.HomeDir, req.Name)
-	if err := os.WriteFile(cert.PrivateKeyPath, []byte(req.PrivateKey), constant.FilePerm); err != nil {
+	// 私钥 0600：WriteFile 的 mode 只对新建文件生效，存量 0644 需主动收紧
+	if err := os.WriteFile(cert.PrivateKeyPath, []byte(req.PrivateKey), 0600); err != nil {
+		return err
+	}
+	if err := os.Chmod(cert.PrivateKeyPath, 0600); err != nil {
 		return err
 	}
 	if err := os.WriteFile(cert.PublicKeyPath, []byte(req.PublicKey), constant.FilePerm); err != nil {

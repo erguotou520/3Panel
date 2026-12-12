@@ -78,7 +78,8 @@ func (w WebsiteService) UpdateAuthBasic(req request.NginxAuthUpdate) (err error)
 		_ = fileOp.CreateDir(path.Dir(absoluteAuthPath), constant.DirPerm)
 	}
 	if !fileOp.Stat(absoluteAuthPath) {
-		_ = fileOp.CreateFile(absoluteAuthPath)
+		// 该文件后续存放 bcrypt 口令哈希，0600 防止本机任意用户读取
+		_ = fileOp.CreateFileWithMode(absoluteAuthPath, 0600)
 	}
 
 	params = append(params, dto.NginxParam{Name: "auth_basic", Params: []string{`"Authentication"`}})
@@ -152,12 +153,18 @@ func (w WebsiteService) UpdateAuthBasic(req request.NginxAuthUpdate) (err error)
 		authArray = append(authArray[:deleteIndex], authArray[deleteIndex+1:]...)
 	}
 
+	// htpasswd 内容为 bcrypt 口令哈希：os.Create 默认 0644 会让本机任意用户读取。
+	// 已验证生产机 nginx master/worker 均以 root 运行，0600 不影响 worker 每请求读取；
+	// OpenFile 的 mode 只对新建文件生效，存量文件由下方 Chmod 收紧。
 	var passFile *os.File
-	passFile, err = os.Create(absoluteAuthPath)
+	passFile, err = os.OpenFile(absoluteAuthPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return
 	}
 	defer passFile.Close()
+	if err = os.Chmod(absoluteAuthPath, 0600); err != nil {
+		return
+	}
 	writer := bufio.NewWriter(passFile)
 	for _, line := range authArray {
 		if line == "" {
@@ -305,7 +312,9 @@ func (w WebsiteService) UpdatePathAuthBasic(req request.NginxPathAuthUpdate) err
 	if req.Remark != "" {
 		line = fmt.Sprintf("%s:%s:%s\n", req.Username, passwdHash, req.Remark)
 	}
-	_ = fileOp.SaveFile(passPath, line, constant.DirPerm)
+	_ = fileOp.SaveFile(passPath, line, 0600)
+	// bcrypt 哈希文件 0600：SaveFile 的 mode 仅对新建文件生效，存量 0755 需主动收紧
+	_ = os.Chmod(passPath, 0600)
 	if err = nginx.WriteConfig(config, nginx.IndentedStyle); err != nil {
 		return buserr.WithErr("ErrUpdateBuWebsite", err)
 	}
