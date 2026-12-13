@@ -225,7 +225,10 @@ func (f FileOp) WriteFile(dst string, in io.Reader, mode fs.FileMode) error {
 
 func (f FileOp) SaveFile(dst string, content string, mode fs.FileMode) error {
 	if !f.Stat(path.Dir(dst)) {
-		_ = f.CreateDir(path.Dir(dst), mode.Perm())
+		// 自动补建父目录：传入的 mode 是文件权限（无 x 位），直接用作目录权限
+		// 会造出不可进入的目录，open 内层文件报 permission denied。补上最低可进入
+		// 位 0111，保留调用方对目录严格程度的意图（0600→0711、0644→0755、0755→0755）。
+		_ = f.CreateDir(path.Dir(dst), mode.Perm()|0111)
 	}
 	file, err := f.Fs.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
@@ -233,14 +236,18 @@ func (f FileOp) SaveFile(dst string, content string, mode fs.FileMode) error {
 	}
 	defer file.Close()
 	write := bufio.NewWriter(file)
-	_, _ = write.WriteString(content)
-	write.Flush()
-	return nil
+	if _, err = write.WriteString(content); err != nil {
+		return err
+	}
+	// 必须把 Flush 错误向上传播，否则磁盘写满/IO 故障时会静默返回成功，
+	// 而调用方（证书/私钥/htpasswd 保存）会误以为落盘成功。
+	return write.Flush()
 }
 
 func (f FileOp) SaveFileWithByte(dst string, content []byte, mode fs.FileMode) error {
 	if !f.Stat(path.Dir(dst)) {
-		_ = f.CreateDir(path.Dir(dst), mode.Perm())
+		// 自动补建父目录：同 SaveFile，需补最低可进入位 0111，避免造出不可进入的目录。
+		_ = f.CreateDir(path.Dir(dst), mode.Perm()|0111)
 	}
 	file, err := f.Fs.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
@@ -248,9 +255,10 @@ func (f FileOp) SaveFileWithByte(dst string, content []byte, mode fs.FileMode) e
 	}
 	defer file.Close()
 	write := bufio.NewWriter(file)
-	_, _ = write.Write(content)
-	write.Flush()
-	return nil
+	if _, err = write.Write(content); err != nil {
+		return err
+	}
+	return write.Flush()
 }
 
 func (f FileOp) ChownR(dst string, uid string, gid string, sub bool) error {
