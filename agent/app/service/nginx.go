@@ -93,7 +93,7 @@ func (n NginxService) GetStatus() (response.NginxStatus, error) {
 	if httpPort != 80 {
 		url = fmt.Sprintf("http://127.0.0.1:%v/nginx_status", httpPort)
 	}
-	res, err := http.Get(url)
+	res, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
 	if err != nil || res.StatusCode > 300 {
 		return response.NginxStatus{}, err
 	}

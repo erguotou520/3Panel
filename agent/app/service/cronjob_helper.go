@@ -298,7 +298,7 @@ func (u *CronjobService) handleSyncIpGroup(cronjob model.Cronjob, taskItem *task
 			if remoteURL == "" {
 				continue
 			}
-			resp, err := http.Get(remoteURL)
+			resp, err := (&http.Client{Timeout: 5 * time.Minute}).Get(remoteURL)
 			if err != nil {
 				continue
 			}
