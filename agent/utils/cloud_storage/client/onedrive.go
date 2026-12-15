@@ -41,7 +41,7 @@ func NewOneDriveClient(vars map[string]interface{}) (*oneDriveClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse OneDrive base URL failed: %w", err)
 	}
-	return &oneDriveClient{client: http.DefaultClient, baseURL: parsedBaseURL, token: token}, nil
+	return &oneDriveClient{client: newBoundedHTTPClient(), baseURL: parsedBaseURL, token: token}, nil
 }
 
 func (o oneDriveClient) ListBuckets() ([]interface{}, error) { return nil, nil }
