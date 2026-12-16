@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/3panel-dev/3panel/agent/app/api/v2/helper"
@@ -23,7 +24,13 @@ var (
 
 type visitorLimiter struct {
 	limiter  *rate.Limiter
-	lastSeen time.Time
+	lastSeen atomic.Int64 // unix nanos
+}
+
+func newVisitorLimiter(refill rate.Limit, burst int, now time.Time) *visitorLimiter {
+	item := &visitorLimiter{limiter: rate.NewLimiter(refill, burst)}
+	item.lastSeen.Store(now.UnixNano())
+	return item
 }
 
 func FileSharePublicAccess() gin.HandlerFunc {
@@ -54,12 +61,9 @@ func FileSharePublicAccess() gin.HandlerFunc {
 
 func allowLimiter(store *sync.Map, key string, refill rate.Limit, burst int) bool {
 	now := time.Now()
-	value, _ := store.LoadOrStore(key, &visitorLimiter{
-		limiter:  rate.NewLimiter(refill, burst),
-		lastSeen: now,
-	})
+	value, _ := store.LoadOrStore(key, newVisitorLimiter(refill, burst, now))
 	item := value.(*visitorLimiter)
-	item.lastSeen = now
+	item.lastSeen.Store(now.UnixNano())
 	return item.limiter.Allow()
 }
 
@@ -79,7 +83,7 @@ func maybeCleanupLimiters() {
 func cleanupLimiterMap(store *sync.Map, now time.Time) {
 	store.Range(func(key, value any) bool {
 		item, ok := value.(*visitorLimiter)
-		if ok && now.Sub(item.lastSeen) > 30*time.Minute {
+		if ok && time.Duration(now.UnixNano()-item.lastSeen.Load()) > 30*time.Minute {
 			store.Delete(key)
 		}
 		return true

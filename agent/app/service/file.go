@@ -1092,8 +1092,8 @@ func (f *FileService) FileDownload(d request.FileDownload) (string, error) {
 	}
 	filePath := d.Paths[0]
 	if d.Compress {
-		tempPath := filepath.Join(os.TempDir(), fmt.Sprintf("%d", time.Now().UnixNano()))
-		if err := os.MkdirAll(tempPath, os.ModePerm); err != nil {
+		tempPath, err := os.MkdirTemp("", "3panel-file-")
+		if err != nil {
 			return "", err
 		}
 		fo := files.NewFileOp()
