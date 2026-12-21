@@ -22,6 +22,7 @@ import (
 	"github.com/3panel-dev/3panel/core/constant"
 	"github.com/3panel-dev/3panel/core/global"
 	psessionUtils "github.com/3panel-dev/3panel/core/init/session/psession"
+	"github.com/3panel-dev/3panel/core/utils/re"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -331,6 +332,9 @@ func closeDB(db *gorm.DB) {
 
 func resolveByDB(dbItem *gorm.DB, values map[string]interface{}, beforeFunctions []functionInfo) {
 	for _, funcs := range beforeFunctions {
+		if !isSafeIdentifier(funcs.DB) || !isSafeIdentifier(funcs.InputColumn) || !isSafeIdentifier(funcs.OutputColumn) {
+			continue
+		}
 		for key, value := range values {
 			if funcs.InputValue != key {
 				continue
@@ -347,6 +351,10 @@ func resolveByDB(dbItem *gorm.DB, values map[string]interface{}, beforeFunctions
 			break
 		}
 	}
+}
+
+func isSafeIdentifier(val string) bool {
+	return re.GetRegex(re.SQLIdentifierPattern).MatchString(val)
 }
 
 func replaceStr(val string, rep ...string) string {
