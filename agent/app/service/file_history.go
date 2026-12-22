@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path"
 	"path/filepath"
@@ -39,7 +40,13 @@ const (
 )
 
 var historyService = NewIFileHistoryService()
-var fileHistoryPathLocks sync.Map
+
+// fileHistoryPathLocks is a fixed-size sharded mutex set instead of a
+// per-path map, so the lock table cannot grow with the number of distinct
+// paths ever touched by file history operations.
+const fileHistoryLockBuckets = 64
+
+var fileHistoryPathLocks [fileHistoryLockBuckets]sync.Mutex
 
 type FileHistoryService struct {
 	repo repo.IFileHistoryRepo
@@ -567,8 +574,13 @@ func (s *FileHistoryService) enforceRetention(fileID string, keepID uint) error 
 }
 
 func (s *FileHistoryService) getPathLock(absPath string) *sync.Mutex {
-	actual, _ := fileHistoryPathLocks.LoadOrStore(absPath, &sync.Mutex{})
-	return actual.(*sync.Mutex)
+	return &fileHistoryPathLocks[pathLockBucket(absPath)]
+}
+
+func pathLockBucket(absPath string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(absPath))
+	return int(h.Sum32() % fileHistoryLockBuckets)
 }
 
 func (s *FileHistoryService) listFileOldest(fileID string) (int64, []model.FileHistory, error) {
