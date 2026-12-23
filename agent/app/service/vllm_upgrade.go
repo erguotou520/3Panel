@@ -112,28 +112,3 @@ func loadVllmImageFromEnv(raw string) string {
 	}
 	return ""
 }
-
-func setVllmImageInEnvContent(content []byte, image string) []byte {
-	normalizedImage := strings.TrimSpace(image)
-	if normalizedImage == "" {
-		return content
-	}
-	lines := strings.Split(string(content), "\n")
-	replaced := false
-	for index, line := range lines {
-		if strings.HasPrefix(line, vllmImageEnvKey+"=") {
-			lines[index] = vllmImageEnvKey + "=" + normalizedImage
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines[len(lines)-1] = vllmImageEnvKey + "=" + normalizedImage
-			lines = append(lines, "")
-		} else {
-			lines = append(lines, vllmImageEnvKey+"="+normalizedImage)
-		}
-	}
-	return []byte(strings.Join(lines, "\n"))
-}

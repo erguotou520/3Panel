@@ -694,12 +694,6 @@ func (s *FileHistoryService) totalSize() (int64, error) {
 	return total, err
 }
 
-func (s *FileHistoryService) listOldest() ([]model.FileHistory, error) {
-	var items []model.FileHistory
-	err := global.DB.Model(&model.FileHistory{}).Order("created_at asc").Find(&items).Error
-	return items, err
-}
-
 func (s *FileHistoryService) buildStoragePath(absPath string, now time.Time) string {
 	fileName := filepath.Base(absPath)
 	extension := filepath.Ext(fileName)

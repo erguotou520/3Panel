@@ -39,15 +39,6 @@ func (b *BaseApi) PageAlert(c *gin.Context) {
 	})
 }
 
-func (b *BaseApi) GetAlerts(c *gin.Context) {
-	alerts, err := alertService.GetAlerts()
-	if err != nil {
-		helper.InternalServer(c, err)
-		return
-	}
-	helper.SuccessWithData(c, alerts)
-}
-
 // @Tags Alert
 // @Summary Create alert
 // @Accept json
@@ -111,20 +102,6 @@ func (b *BaseApi) UpdateAlert(c *gin.Context) {
 		return
 	}
 	helper.Success(c)
-}
-
-func (b *BaseApi) GetAlert(c *gin.Context) {
-	id, err := helper.GetParamID(c)
-	if err != nil {
-		helper.BadRequest(c, errors.New("no such id in request param"))
-		return
-	}
-	alert, err := alertService.GetAlert(id)
-	if err != nil {
-		helper.InternalServer(c, err)
-		return
-	}
-	helper.SuccessWithData(c, alert)
 }
 
 // @Tags Alert
