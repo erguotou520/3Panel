@@ -48,6 +48,9 @@ func PostLocalCore(url string) error {
 	}
 	client := &http.Client{
 		Transport: tr,
+		// core 挂死时 Do() 可无限挂起（cron/续证路径会因此卡死），
+		// 目标为本机 127.0.0.1，30s 足够宽裕，统一兜底所有阶段。
+		Timeout: 30 * time.Second,
 	}
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)

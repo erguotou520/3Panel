@@ -155,12 +155,15 @@ func sendWithSSL(config SMTPConfig, addr string, toList []string, msg string, tr
 	if transport != nil && transport.DialContext != nil {
 		conn, err = transport.DialContext(context.Background(), "tcp", addr)
 	} else {
-		conn, err = net.Dial("tcp", addr)
+		conn, err = net.DialTimeout("tcp", addr, 60*time.Second)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to connect to SMTP server: %w", err)
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		return fmt.Errorf("failed to set smtp connection deadline: %w", err)
+	}
 	tlsConfig := &tls.Config{
 		ServerName: config.Host,
 	}
@@ -186,12 +189,15 @@ func sendWithStartTLS(config SMTPConfig, addr string, toList []string, msg strin
 	if transport != nil && transport.DialContext != nil {
 		conn, err = transport.DialContext(context.Background(), "tcp", addr)
 	} else {
-		conn, err = net.Dial("tcp", addr)
+		conn, err = net.DialTimeout("tcp", addr, 60*time.Second)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to connect to SMTP server: %w", err)
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		return fmt.Errorf("failed to set smtp connection deadline: %w", err)
+	}
 
 	client, err := smtp.NewClient(conn, config.Host)
 	if err != nil {
@@ -214,12 +220,15 @@ func sendPlaintext(config SMTPConfig, addr string, toList []string, msg string, 
 	if transport != nil && transport.DialContext != nil {
 		conn, err = transport.DialContext(context.Background(), "tcp", addr)
 	} else {
-		conn, err = net.Dial("tcp", addr)
+		conn, err = net.DialTimeout("tcp", addr, 60*time.Second)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to connect to SMTP server: %w", err)
 	}
 	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		return fmt.Errorf("failed to set smtp connection deadline: %w", err)
+	}
 
 	client, err := smtp.NewClient(conn, config.Host)
 	if err != nil {
