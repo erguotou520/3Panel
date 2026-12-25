@@ -294,7 +294,7 @@ func (f *Ftp) UserAdd(username, passwd, path string, uid, gid uint) error {
 	if err != nil {
 		return fmt.Errorf("generate pure-ftpd entry failed, err: %v", err)
 	}
-	pwdFile, err := os.OpenFile("/etc/pure-ftpd/pureftpd.passwd", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	pwdFile, err := os.OpenFile("/etc/pure-ftpd/pureftpd.passwd", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -367,7 +367,7 @@ func (f *Ftp) SetPasswd(username, passwd string) error {
 	}
 	pwdFile.Close()
 
-	pwdFile, err = os.Create("/etc/pure-ftpd/pureftpd.passwd")
+	pwdFile, err = os.OpenFile("/etc/pure-ftpd/pureftpd.passwd", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
