@@ -9,6 +9,7 @@ import (
 
 	"github.com/3panel-dev/3panel/core/global"
 	"github.com/3panel-dev/3panel/core/utils/cmd"
+	"github.com/3panel-dev/3panel/core/utils/common"
 	fileUtils "github.com/3panel-dev/3panel/core/utils/files"
 )
 
@@ -102,7 +103,7 @@ func loadRestorePath(upgradeDir string) (string, error) {
 		return "no such file", nil
 	}
 	sort.Slice(folders, func(i, j int) bool {
-		return folders[i] > folders[j]
+		return common.ComparePanelVersion(folders[i], folders[j])
 	})
 	return folders[0], nil
 }

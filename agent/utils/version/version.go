@@ -1,22 +1,18 @@
 package version
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/3panel-dev/3panel/agent/app/dto"
 	"github.com/3panel-dev/3panel/agent/app/model"
 	"github.com/3panel-dev/3panel/agent/constant"
 	"github.com/3panel-dev/3panel/agent/global"
 	"github.com/3panel-dev/3panel/agent/utils/common"
+	"github.com/3panel-dev/3panel/agent/utils/req_helper"
 )
 
 func GetUpgradeVersionInfo() (*dto.UpgradeInfo, error) {
@@ -104,7 +100,7 @@ func loadVersion(isLatest bool, currentVersion, mode string) string {
 	if !isLatest {
 		path = fmt.Sprintf("%s/%s/latest.current", global.RepoURL(), mode)
 	}
-	_, latestVersionRes, err := HandleRequest(path, http.MethodGet, constant.TimeOut20s)
+	_, latestVersionRes, err := req_helper.HandleRequest(path, http.MethodGet, constant.TimeOut20s)
 	if err != nil {
 		global.LOG.Errorf("load latest version from oss failed, err: %v", err)
 		return ""
@@ -161,54 +157,9 @@ func checkVersion(v2, v1 string) string {
 }
 
 func loadReleaseNotes(path string) (string, error) {
-	_, releaseNotes, err := HandleRequest(path, http.MethodGet, constant.TimeOut20s)
+	_, releaseNotes, err := req_helper.HandleRequest(path, http.MethodGet, constant.TimeOut20s)
 	if err != nil {
 		return "", err
 	}
 	return string(releaseNotes), nil
-}
-
-func HandleRequest(url, method string, timeout int) (int, []byte, error) {
-	defer func() {
-		if r := recover(); r != nil {
-			global.LOG.Errorf("handle request failed, error message: %v", r)
-			return
-		}
-	}()
-
-	transport := loadRequestTransport()
-	client := http.Client{Timeout: time.Duration(timeout) * time.Second, Transport: transport}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, method, url, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, nil, errors.New(resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	return resp.StatusCode, body, nil
-}
-
-func loadRequestTransport() *http.Transport {
-	return &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   60 * time.Second,
-			KeepAlive: 60 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		IdleConnTimeout:       15 * time.Second,
-	}
 }
