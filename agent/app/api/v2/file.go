@@ -1249,6 +1249,8 @@ func mergeChunks(fileName string, fileDir string, dstDir string, chunkCount int,
 // @Router /files/chunkupload [post]
 func (b *BaseApi) UploadChunkFiles(c *gin.Context) {
 	var err error
+	// 分块大小由客户端决定，限制请求体上限，防止超大 chunk 被 io.ReadAll 一次性读入内存导致 OOM（前端最大分块 5 MiB）。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<20)
 	fileForm, err := c.FormFile("chunk")
 	if err != nil {
 		helper.BadRequest(c, err)

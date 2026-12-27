@@ -266,6 +266,8 @@ func (b *BaseApi) UploadWebsiteSSL(c *gin.Context) {
 // @Router /websites/ssl/upload/file [post]
 // @x-panel-log {"bodyKeys":["type"],"paramKeys":[],"BeforeFunctions":[],"formatZH":"上传 ssl 文件 [type]","formatEN":"Upload ssl file [type]"}
 func (b *BaseApi) UploadSSLFile(c *gin.Context) {
+	// 证书/私钥 PEM 大小由客户端决定，限制请求体上限，防止超大文件被 io.ReadAll 一次性读入内存导致 OOM。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20)
 	var req request.WebsiteSSLFileUpload
 
 	req.Description = c.PostForm("description")

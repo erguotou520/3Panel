@@ -2,6 +2,7 @@ package v2
 
 import (
 	"io"
+	"net/http"
 
 	"github.com/3panel-dev/3panel/agent/app/api/v2/helper"
 	"github.com/3panel-dev/3panel/agent/app/dto"
@@ -126,6 +127,8 @@ func (b *BaseApi) GetWebsiteTemplate(c *gin.Context) {
 // @Security Timestamp
 // @Router /websites/templates/upload [post]
 func (b *BaseApi) UploadTemplateZip(c *gin.Context) {
+	// 模板 zip 大小由客户端决定，限制请求体上限，防止超大文件被 io.ReadAll 一次性读入内存导致 OOM。
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<20)
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
 		helper.BadRequest(c, err)
