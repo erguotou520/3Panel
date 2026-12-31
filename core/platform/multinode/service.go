@@ -57,7 +57,7 @@ func (m *multiNodeHelper) Proxy(c *gin.Context, currentNode string) {
 	transport, addr, err := nodeTransport(currentNode)
 	if err != nil {
 		global.LOG.Errorf("proxy to node %s failed: %v", currentNode, err)
-		c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"message": err.Error()})
+		c.AbortWithStatusJSON(http.StatusBadGateway, gin.H{"message": "Bad Gateway"})
 		return
 	}
 	rp := &httputil.ReverseProxy{
@@ -71,8 +71,9 @@ func (m *multiNodeHelper) Proxy(c *gin.Context, currentNode string) {
 		},
 		Transport: transport,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			global.LOG.Errorf("node proxy failed, %s %s: %v", req.Method, req.URL.Path, err)
 			rw.WriteHeader(http.StatusBadGateway)
-			_, _ = rw.Write([]byte("Bad Gateway: " + err.Error()))
+			_, _ = rw.Write([]byte("Bad Gateway"))
 		},
 	}
 	defer func() {

@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/3panel-dev/3panel/core/global"
 	"github.com/3panel-dev/3panel/core/utils/clientip"
 	"github.com/3panel-dev/3panel/core/utils/publicshare"
 )
@@ -31,25 +33,34 @@ func SockPath() string {
 
 var (
 	LocalAgentProxy *httputil.ReverseProxy
+	localClient     *http.Client
+	localClientOnce sync.Once
 )
 
 // LocalClient dials the agent running on this host over its unix socket. It
 // is the direct-request counterpart of LocalAgentProxy and is used for
 // fan-out probes that need a plain response rather than a proxied stream.
+// The client is shared: building a fresh transport per call discards the
+// idle-connection pool (every probe re-dials the unix socket) and strands
+// the previous keep-alive connections, the same leak pattern fixed for the
+// remote node probes in app/service/node.go.
 func LocalClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return dialer.DialContext(ctx, "unix", SockPath())
+	localClientOnce.Do(func() {
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		localClient = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return dialer.DialContext(ctx, "unix", SockPath())
+				},
+				ForceAttemptHTTP2:   false,
+				MaxIdleConns:        50,
+				MaxIdleConnsPerHost: 50,
+				IdleConnTimeout:     30 * time.Second,
 			},
-			ForceAttemptHTTP2:   false,
-			MaxIdleConns:        50,
-			MaxIdleConnsPerHost: 50,
-			IdleConnTimeout:     30 * time.Second,
-		},
-		Timeout: 5 * time.Second,
-	}
+			Timeout: 5 * time.Second,
+		}
+	})
+	return localClient
 }
 
 func Init() {
@@ -89,8 +100,11 @@ func newLocalAgentProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 		},
 		Transport: transport,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			// 只向客户端返回通用错误；dial 失败会暴露 agent socket
+			// 路径（如 /etc/3panel/agent.sock），详细错误仅留服务端日志。
+			global.LOG.Errorf("local agent proxy failed, %s %s: %v", req.Method, req.URL.Path, err)
 			rw.WriteHeader(http.StatusBadGateway)
-			_, _ = rw.Write([]byte("Bad Gateway: " + err.Error()))
+			_, _ = rw.Write([]byte("Bad Gateway"))
 		},
 	}
 }
