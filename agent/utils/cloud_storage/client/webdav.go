@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -43,9 +42,8 @@ func newWebDAVClient(ctx context.Context, vars map[string]interface{}) (*webDAVC
 	if strings.HasPrefix(address, "https") {
 		tlsConfig.InsecureSkipVerify = true
 	}
-	var transport http.RoundTripper = &http.Transport{
-		TLSClientConfig: tlsConfig,
-	}
+	transport := newBoundedHTTPTransport()
+	transport.TLSClientConfig = tlsConfig
 	client.SetTransport(transport)
 	if err := client.ConnectWithContext(ctx); err != nil {
 		return nil, err

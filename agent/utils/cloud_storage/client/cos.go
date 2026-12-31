@@ -42,6 +42,7 @@ func NewCosClient(vars map[string]interface{}) (*cosClient, error) {
 		Transport: &cosSDK.AuthorizationTransport{
 			SecretID:  accessKey,
 			SecretKey: secretKey,
+			Transport: newBoundedHTTPTransport(),
 		},
 	})
 
@@ -52,6 +53,7 @@ func NewCosClient(vars map[string]interface{}) (*cosClient, error) {
 			Transport: &cosSDK.AuthorizationTransport{
 				SecretID:  accessKey,
 				SecretKey: secretKey,
+				Transport: newBoundedHTTPTransport(),
 			},
 		})
 		return &cosClient{client: client, clientWithBucket: clientWithBucket, scType: scType}, nil
