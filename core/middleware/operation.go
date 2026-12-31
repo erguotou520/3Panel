@@ -14,6 +14,7 @@ import (
 	"path"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/3panel-dev/3panel/core/app/model"
@@ -32,6 +33,27 @@ const (
 	headerNeedOperationResolve = "X-Need-Op-Resolve"
 	headerOperationResolved    = "X-Op-Resolved"
 )
+
+var (
+	xLogSwaggerOnce sync.Once
+	xLogSwagger     map[string]operationJson
+)
+
+// loadSwagger 解析构建期嵌入的 x-log.json。该文件在运行期不可变，
+// 且每次调用方只按 path 取值并拷贝结构体（fillOperationDetail 仅改写
+// 副本的 FormatZH/FormatEN），因此解析结果可跨请求安全共享，
+// 避免每个操作请求重复 Unmarshal 约 83KB JSON。
+func loadSwagger() map[string]operationJson {
+	xLogSwaggerOnce.Do(func() {
+		swagger := make(map[string]operationJson)
+		if err := json.Unmarshal(docs.XLogJson, &swagger); err != nil {
+			global.LOG.Errorf("parse embedded x-log.json failed, operation log will be skipped, err: %v", err)
+			return
+		}
+		xLogSwagger = swagger
+	})
+	return xLogSwagger
+}
 
 func OperationLog() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -54,8 +76,8 @@ func OperationLog() gin.HandlerFunc {
 			Path:      pathItem,
 			UserAgent: c.Request.UserAgent(),
 		}
-		swagger := make(map[string]operationJson)
-		if err := json.Unmarshal(docs.XLogJson, &swagger); err != nil {
+		swagger := loadSwagger()
+		if len(swagger) == 0 {
 			c.Next()
 			return
 		}
